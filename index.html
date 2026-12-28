@@ -4,9 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b0d0c">
-<meta name="description" content="Live motion detection in your browser. Moving objects get a green box. Video never leaves your device.">
-<title>Motion Detector</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0d0c'/%3E%3Crect x='7' y='9' width='18' height='14' fill='none' stroke='%2339ff14' stroke-width='3'/%3E%3C/svg%3E">
+<meta name="description" content="Finds people, vehicles and animals in live camera or video, right in your browser. Video never leaves your device.">
+<title>People, Vehicle and Animal Detector</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0d0c'/%3E%3Crect x='7' y='9' width='18' height='14' fill='none' stroke='%2300ff00' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="preconnect" href="https://storage.googleapis.com" crossorigin>
 <style>
   :root {
     --bg: #0b0d0c;
@@ -16,7 +18,7 @@
     --line: #2a302d;
     --text: #e6ebe8;
     --muted: #97a19b;
-    --green: #39ff14;
+    --green: #00ff00;
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Roboto Mono", monospace;
     color-scheme: dark;
   }
@@ -38,31 +40,34 @@
   #hud {
     position: absolute;
     top: calc(12px + env(safe-area-inset-top)); left: calc(12px + env(safe-area-inset-left));
-    margin: 0; padding: 8px 12px;
-    display: grid; grid-template-columns: auto auto; gap: 2px 16px;
-    background: rgba(8, 10, 9, .78); border-radius: 4px;
-    font: 12px/1.5 var(--mono); pointer-events: none;
+    padding: 8px 12px; background: rgba(8, 10, 9, .78); border-radius: 4px;
+    font: 12px/1.5 var(--mono); font-variant-numeric: tabular-nums; pointer-events: none;
   }
-  #hud dt { color: var(--muted); }
-  #hud dd { margin: 0; text-align: right; min-width: 3ch; font-variant-numeric: tabular-nums; }
-  #hud #count { color: var(--green); }
+  #status::before {
+    content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px;
+    border-radius: 50%; background: var(--muted);
+  }
+  #status[data-state="live"]::before { background: var(--green); }
+  #status[data-state="error"]::before { background: #ff5a4d; }
+  #stats { color: var(--muted); }
 
   #empty {
     position: absolute; inset: 0; display: grid; place-content: center;
-    padding: 96px 24px 24px; text-align: center;
+    padding: 72px 24px 24px; text-align: center;
   }
   #empty h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; text-wrap: balance; }
-  #empty p { margin: 0 auto; max-width: 40ch; color: var(--muted); text-wrap: pretty; }
+  #empty p { margin: 0 auto; max-width: 42ch; color: var(--muted); text-wrap: pretty; }
 
   #message {
     position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
-    width: max-content; max-width: calc(100% - 32px); padding: 9px 14px;
-    background: rgba(8, 10, 9, .9); border: 1px solid var(--line); border-radius: 4px;
-    font-size: 14px; text-align: center;
+    width: max-content; max-width: min(56ch, calc(100% - 32px)); padding: 10px 14px;
+    background: rgba(8, 10, 9, .92); border: 1px solid var(--line); border-radius: 4px;
+    font-size: 14px; text-align: center; text-wrap: pretty;
   }
+  #message button { min-height: 36px; margin: 8px 0 0; }
 
   #panel {
-    flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 14px 28px;
+    flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px;
     padding: 12px calc(16px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
     background: var(--panel); border-top: 1px solid var(--line);
   }
@@ -78,30 +83,32 @@
   button.primary:hover:not(:disabled) { background: #fff; }
   button:focus-visible, input:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
 
-  #sliders { flex: 1 1 480px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 24px; }
-  #sliders label { display: grid; grid-template-columns: 1fr auto; font-size: 13px; color: var(--muted); }
-  #sliders output { color: var(--text); font: 12px/1.5 var(--mono); }
-  #sliders input {
-    grid-column: 1 / -1; width: 100%; height: 24px; margin: 0;
+  #groups { display: flex; gap: 4px 20px; }
+  #groups label { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; }
+  #groups input { width: 18px; height: 18px; margin: 0; accent-color: var(--text); cursor: pointer; }
+
+  #confidenceRow { flex: 1 1 220px; max-width: 420px; display: grid; grid-template-columns: 1fr auto; font-size: 13px; color: var(--muted); }
+  #confidenceRow output { color: var(--text); font: 12px/1.5 var(--mono); }
+  #confidenceRow input {
+    grid-column: 1 / -1; width: 100%; height: 26px; margin: 0;
     accent-color: var(--text); cursor: pointer; touch-action: pan-y;
   }
 
   @media (max-width: 640px) {
-    #panel { padding-top: 10px; gap: 10px; }
-    #buttons { width: 100%; }
+    #panel { padding-top: 10px; gap: 6px; }
+    #buttons, #groups { width: 100%; }
     #buttons button { flex: 1 1 auto; padding: 0 10px; }
-    #sliders { flex-basis: 100%; grid-template-columns: 1fr; gap: 6px; }
-    #sliders label { grid-template-columns: 8.5em 1fr 4ch; align-items: center; column-gap: 10px; }
-    #sliders input { grid-column: 2; grid-row: 1; height: 30px; }
-    #sliders output { grid-column: 3; text-align: right; }
+    #groups { justify-content: space-between; }
+    #confidenceRow { flex-basis: 100%; max-width: none; }
   }
   /* Phone held sideways: keep the controls to one thin row */
   @media (max-height: 460px) and (min-width: 641px) {
-    #panel { flex-wrap: nowrap; gap: 16px; padding-top: 6px; padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
-    #buttons { flex-wrap: nowrap; }
-    #buttons button { padding: 0 10px; font-size: 13px; }
-    #sliders { flex-basis: 0; min-width: 0; gap: 12px; }
-    #sliders label { font-size: 11px; }
+    #panel { flex-wrap: nowrap; gap: 14px; padding-top: 4px; padding-bottom: calc(4px + env(safe-area-inset-bottom)); font-size: 13px; }
+    #buttons { flex-wrap: nowrap; gap: 6px; }
+    #buttons button { padding: 0 9px; }
+    #groups { gap: 12px; }
+    #groups label { gap: 5px; }
+    #confidenceRow { flex-basis: 0; min-width: 0; font-size: 11px; }
   }
 </style>
 </head>
@@ -112,31 +119,30 @@
   <canvas id="overlay" aria-hidden="true"></canvas>
   <div id="empty">
     <h1>Start the camera or upload a video</h1>
-    <p>Anything that moves gets a green box. Keep the camera still for best results. Your video stays on this device.</p>
+    <p>People, vehicles and animals get a green box, even while the camera moves. Your video stays on this device.</p>
   </div>
-  <dl id="hud">
-    <dt>FPS</dt><dd id="fps">0</dd>
-    <dt>Moving Objects Count</dt><dd id="count">0</dd>
-  </dl>
-  <div id="message" role="status" hidden></div>
+  <div id="hud">
+    <div id="status" role="status">Loading AI model...</div>
+    <div id="stats" hidden></div>
+  </div>
+  <div id="message" role="alert" hidden><span id="messageText"></span><br><button id="retryBtn" type="button" hidden>Try again</button></div>
 </main>
 
 <section id="panel" aria-label="Controls">
   <div id="buttons">
-    <button id="cameraBtn" class="primary" type="button">Start camera</button>
-    <button id="flipBtn" type="button" hidden>Switch camera</button>
+    <button id="cameraBtn" class="primary" type="button">Live camera</button>
+    <button id="flipBtn" type="button" hidden>Front camera</button>
     <button id="uploadBtn" type="button">Upload video</button>
-    <button id="playBtn" type="button" disabled>Pause</button>
+    <button id="playBtn" type="button" hidden>Pause</button>
     <input id="file" type="file" accept="video/mp4,video/webm,video/*" hidden>
   </div>
-  <div id="sliders">
-    <label for="sensitivity">Motion sensitivity <output id="sensitivityOut"></output>
-      <input id="sensitivity" type="range" min="1" max="100" value="60"></label>
-    <label for="smoothing">Box smoothing <output id="smoothingOut"></output>
-      <input id="smoothing" type="range" min="0" max="100" value="50"></label>
-    <label for="minSize">Minimum size <output id="minSizeOut"></output>
-      <input id="minSize" type="range" min="1" max="100" value="25"></label>
+  <div id="groups" role="group" aria-label="What to detect">
+    <label><input type="checkbox" id="showHumans" checked>Humans</label>
+    <label><input type="checkbox" id="showVehicles" checked>Vehicles</label>
+    <label><input type="checkbox" id="showAnimals" checked>Animals</label>
   </div>
+  <label id="confidenceRow" for="confidence">Confidence threshold <output id="confidenceOut">0.50</output>
+    <input id="confidence" type="range" min="0.2" max="0.95" step="0.01" value="0.5"></label>
 </section>
 
 <script>
@@ -146,277 +152,414 @@ const $ = id => document.getElementById(id);
 const video = $('video'), overlay = $('overlay'), stage = $('stage');
 const ctx = overlay.getContext('2d');
 
-/* ---------- Settings (sliders) ---------- */
+/* ================================================================
+   AI engine: TensorFlow.js + COCO-SSD
 
-const settings = { threshold: 0, smoothTau: 0, minArea: 0 };
+   NOTE ON WEBGL AND FALLBACK
+   - Speed order is WebGL (graphics chip), then WebAssembly, then plain
+     JavaScript on the CPU. The first one that loads and passes a test run wins.
+     If WebGL works but is slow, WebAssembly is timed too and the faster is kept.
+   - If WebGL stops working later (phones do this when a tab sleeps), the engine
+     restarts by itself: once more with WebGL, then with the next option.
+   - The engine runs in a background worker so the picture and boxes stay smooth
+     while the AI is thinking. Browsers without that support run it in the page.
 
-function readSliders() {
-  const s = +$('sensitivity').value, m = +$('smoothing').value, a = +$('minSize').value;
-  // Colour difference (0-255) a pixel needs before it counts as changed: 60 down to 8.
-  settings.threshold = 60 * Math.pow(8 / 60, (s - 1) / 99);
-  // Time constant in seconds of the easing between box positions.
-  settings.smoothTau = 0.4 * Math.pow(m / 100, 1.5);
-  // Smallest box, as a share of the frame: 0.02% up to 8%.
-  settings.minArea = 0.0002 * Math.pow(400, (a - 1) / 99);
-  $('sensitivityOut').value = s;
-  $('smoothingOut').value = m;
-  $('minSizeOut').value = a;
+   This function is also sent to the worker as text, so it must not use
+   anything defined outside itself.
+   ================================================================ */
+function createEngine() {
+  const CDNS = ['https://cdn.jsdelivr.net/npm/', 'https://unpkg.com/'];
+  const TF = '@tensorflow/tfjs@4.22.0/dist/tf.min.js';
+  const COCO = '@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js';
+  const WASM = '@tensorflow/tfjs-backend-wasm@4.22.0/dist/';
+  const MODEL = 'https://storage.googleapis.com/tfjs-models/savedmodel/ssdlite_mobilenet_v2/model.json';
+
+  // The only classes that are ever reported: [COCO id, name, group].
+  const CLASSES = [
+    [1, 'person', 'humans'],
+    [2, 'bicycle', 'vehicles'], [3, 'car', 'vehicles'], [4, 'motorcycle', 'vehicles'],
+    [5, 'airplane', 'vehicles'], [6, 'bus', 'vehicles'], [7, 'train', 'vehicles'],
+    [8, 'truck', 'vehicles'], [9, 'boat', 'vehicles'],
+    [16, 'bird', 'animals'], [17, 'cat', 'animals'], [18, 'dog', 'animals'],
+    [19, 'horse', 'animals'], [20, 'sheep', 'animals'], [21, 'cow', 'animals'],
+    [22, 'elephant', 'animals'], [23, 'bear', 'animals'], [24, 'zebra', 'animals'],
+    [25, 'giraffe', 'animals']
+  ];
+  let detector = null, contextLost = false, usingWebGL = true;
+  let onLost = () => {};       // stops a detection that is waiting on lost graphics
+
+  function loadScript(url) {
+    if (typeof document === 'undefined') { importScripts(url); return Promise.resolve(); }
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = url; s.crossOrigin = 'anonymous';
+      s.onload = resolve;
+      s.onerror = () => { s.remove(); reject(new Error('Could not load ' + url)); };
+      document.head.appendChild(s);
+    });
+  }
+  async function fromCdn(path) {
+    let error;
+    for (const cdn of CDNS) {
+      try { await loadScript(cdn + path); return cdn; } catch (e) { error = e; }
+    }
+    throw error;
+  }
+
+  async function start(backends, onProgress) {
+    let weights;
+    try {
+      if (!self.tf) await fromCdn(TF);
+      if (!self.cocoSsd) await fromCdn(COCO);
+      // Download the model once; it can then be tried on several backends.
+      weights = await tf.io.browserHTTPRequest(MODEL, { onProgress }).load();
+    } catch (e) {
+      e.isNetwork = true;
+      throw e;
+    }
+    let error = new Error('No backend available'), best = null;
+    const blank = new Uint8ClampedArray(300 * 300 * 4);
+    for (const backend of backends) {
+      if (best && backend === 'cpu') break;
+      try {
+        if (backend === 'wasm') {
+          const cdn = await fromCdn(WASM + 'tf-backend-wasm.min.js');
+          tf.wasm.setWasmPaths(cdn + WASM);
+        }
+        if (!await tf.setBackend(backend)) continue;
+        await tf.ready();
+        // load() also does a test run, which prepares the graphics chip.
+        detector = await cocoSsd.load({ modelUrl: tf.io.fromMemory(weights) });
+        contextLost = false;
+        if (backend === 'webgl') {
+          const canvas = tf.backend().gpgpu.gl.canvas;
+          canvas.addEventListener('webglcontextlost', () => { contextLost = true; onLost(); });
+        }
+        await detect(blank, 300, 0.5);
+        const began = performance.now();
+        await detect(blank, 300, 0.5);
+        const ms = performance.now() - began;
+        if (!best || ms < best.ms) best = { backend, detector, ms };
+        if (ms < 150) break;
+      } catch (e) { error = e; }
+    }
+    if (!best) throw error;
+    detector = best.detector;
+    await tf.setBackend(best.backend);
+    usingWebGL = best.backend === 'webgl';
+    return best.backend;
+  }
+
+  const overlap = (a, b) => {
+    const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+    const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+    return w > 0 && h > 0 ? w * h / (a.w * a.h + b.w * b.h - w * h) : 0;
+  };
+
+  // rgba: size x size pixels. Returns boxes in 0-1 coordinates.
+  // Reads the COCO-SSD network's raw scores rather than calling detect(), which
+  // ties the overlap limit to the score threshold and so drops people in groups.
+  async function detect(rgba, size, minScore) {
+    if (contextLost && usingWebGL) throw new Error('WebGL context lost');
+    const rgb = new Int32Array(size * size * 3);
+    for (let i = 0, j = 0; j < rgb.length; i += 4) { rgb[j++] = rgba[i]; rgb[j++] = rgba[i + 1]; rgb[j++] = rgba[i + 2]; }
+    const input = tf.tensor4d(rgb, [1, size, size, 3], 'int32');
+    let output = [], scores, boxes, columns;
+    try {
+      const lost = new Promise((_, reject) => {
+        onLost = () => { if (usingWebGL) reject(new Error('WebGL context lost')); };
+      });
+      lost.catch(() => {});
+      output = await Promise.race([detector.model.executeAsync(input), lost]);
+      const scoreT = output.find(t => t.shape[t.shape.length - 1] > 4);
+      const boxT = output.find(t => t.shape[t.shape.length - 1] === 4);
+      columns = scoreT.shape[scoreT.shape.length - 1];
+      [scores, boxes] = await Promise.race([Promise.all([scoreT.data(), boxT.data()]), lost]);
+    } finally {
+      input.dispose();
+      tf.dispose(output);
+    }
+    if ((contextLost && usingWebGL) || !(scores[0] >= 0)) throw new Error('The backend returned bad data');
+
+    const found = [];
+    for (let i = 0, o = 0; o < scores.length; i++, o += columns) {
+      let best = null, score = minScore;
+      for (const c of CLASSES) if (scores[o + c[0] - 1] >= score) { score = scores[o + c[0] - 1]; best = c; }
+      if (!best) continue;
+      // Skip it if the AI thinks a class we ignore (chair, bottle, TV...) fits better.
+      let other = false;
+      for (let c = 0; c < columns && !other; c++) other = scores[o + c] > score;
+      if (other) continue;
+      const y0 = Math.max(0, boxes[i * 4]), x0 = Math.max(0, boxes[i * 4 + 1]);
+      const y1 = Math.min(1, boxes[i * 4 + 2]), x1 = Math.min(1, boxes[i * 4 + 3]);
+      if (x1 > x0 && y1 > y0) found.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0, score, name: best[1], group: best[2] });
+    }
+    // Keep the best box of each object (a van can score as both car and truck).
+    found.sort((a, b) => b.score - a.score);
+    const kept = [];
+    for (const d of found) {
+      if (kept.length < 50 && !kept.some(k => k.group === d.group && overlap(k, d) > 0.5)) kept.push(d);
+    }
+    return kept;
+  }
+  return { start, detect };
 }
-for (const id of ['sensitivity', 'smoothing', 'minSize']) $(id).addEventListener('input', readSliders);
-readSliders();
 
-/* ---------- Detector: background subtraction on a small offscreen canvas ---------- */
+/* ---------- Running the engine: in a worker, or in the page ---------- */
 
-const MOTION_MEMORY = 0.35;   // seconds a pixel stays "recently moving"
+const BACKENDS = ['webgl', 'wasm', 'cpu'];
+let ai = null;                 // { detect(rgba, size, minScore), close() }
+let aiState = 'loading';       // loading | ready | failed
+let retriedSame = false;
+
+function workerEngine(backends, onProgress) {
+  const code = `const engine = (${createEngine})();
+    onmessage = async ({ data: m }) => {
+      try {
+        const result = m.backends
+          ? await engine.start(m.backends, p => postMessage({ progress: p }))
+          : await engine.detect(m.rgba, m.size, m.minScore);
+        postMessage({ result });
+      } catch (e) { postMessage({ error: String(e && e.message || e), isNetwork: !!(e && e.isNetwork) }); }
+    };`;
+  const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+  const worker = new Worker(url);
+  let waiting = null;
+  const settle = (how, value) => { const w = waiting; waiting = null; if (w) w[how](value); };
+  worker.onmessage = ({ data: m }) => {
+    if ('progress' in m) onProgress(m.progress);
+    else if ('error' in m) settle('reject', Object.assign(new Error(m.error), { isNetwork: m.isNetwork }));
+    else settle('resolve', m.result);
+  };
+  worker.onerror = e => { e.preventDefault(); settle('reject', new Error(e.message || 'Worker failed')); };
+  const ask = (m, transfer) => new Promise((resolve, reject) => {
+    waiting = { resolve, reject };
+    worker.postMessage(m, transfer || []);
+  });
+  const close = () => { worker.terminate(); URL.revokeObjectURL(url); settle('reject', new Error('Closed')); };
+  return ask({ backends }).then(
+    backend => ({ backend, close, detect: (rgba, size, minScore) => ask({ rgba, size, minScore }, [rgba.buffer]) }),
+    e => { close(); throw e; });
+}
+
+async function pageEngine(backends, onProgress) {
+  const engine = createEngine();
+  return { backend: await engine.start(backends, onProgress), close() {}, detect: engine.detect };
+}
+
+async function startAI(backends = BACKENDS) {
+  aiState = 'loading';
+  loadProgress = 0;
+  if (ai) ai.close();
+  ai = null;
+  showStatus();
+  const onProgress = p => { loadProgress = p; showStatus(); };
+  try {
+    if (window.Worker && window.OffscreenCanvas) {
+      try { ai = await workerEngine(backends, onProgress); }
+      catch (e) { if (e.isNetwork) throw e; console.warn('Worker unavailable, running in the page.', e); }
+    }
+    if (!ai) ai = await pageEngine(backends, onProgress);
+    aiState = 'ready';
+    console.info('AI backend: ' + ai.backend);
+    if (ai.backend === 'cpu') say('This browser can’t use fast graphics, so boxes will update slowly.', { ms: 6000 });
+  } catch (e) {
+    console.error(e);
+    aiState = 'failed';
+    say(e.isNetwork
+      ? 'The AI model could not be downloaded. Check your internet connection or ad blocker.'
+      : 'The AI model could not start in this browser. Try the latest Chrome, Edge or Safari.', { retry: true });
+  }
+  showStatus();
+}
+
+function recoverAI(error) {
+  console.warn('AI stopped: ' + error.message);
+  const failed = ai.backend;
+  const next = BACKENDS.slice(BACKENDS.indexOf(failed) + (retriedSame ? 1 : 0));
+  retriedSame = !retriedSame;
+  startAI(next.length ? next : ['cpu']);
+}
+
+/* ---------- Sending video frames to the AI ---------- */
+
+const SIZE = 300;              // the model's own input size
 const work = document.createElement('canvas');
+work.width = work.height = SIZE;
 const wctx = work.getContext('2d', { willReadFrequently: true });
-let longSide = 320;           // drops automatically on slow devices
-let W = 0, H = 0, N = 0;
-let bg, fast, noise, lastMoved, raw, mask, grown, tmp, stack;
-let modelReady = false, lastDetect = 0, clock = 0, slowMs = 0, busySince = 0;
-const hist = new Int32Array(511);
+wctx.imageSmoothingQuality = 'high';
+let busy = false, sourceId = 0, lastFrameTime = -1, lastSent = 0;
+let interval = 0.1, latency = 0.1, resultCount = 0;
 
-function allocate() {
-  const scale = longSide / Math.max(video.videoWidth, video.videoHeight);
-  W = work.width = Math.max(16, Math.round(video.videoWidth * scale));
-  H = work.height = Math.max(16, Math.round(video.videoHeight * scale));
-  N = W * H;
-  bg = new Float32Array(N * 3);        // running-average background
-  fast = new Float32Array(N * 3);      // short average, to tell moving from merely different
-  noise = new Float32Array(N);         // usual flicker of each pixel
-  lastMoved = new Float32Array(N);
-  raw = new Uint8Array(N); mask = new Uint8Array(N);
-  grown = new Uint8Array(N); tmp = new Uint8Array(N);
-  stack = new Int32Array(N);
-  modelReady = false;
-}
-
-function learnFrom(px) {
-  for (let i = 0, j = 0, k = 0; i < N; i++, j += 3, k += 4) {
-    bg[j] = fast[j] = px[k]; bg[j + 1] = fast[j + 1] = px[k + 1]; bg[j + 2] = fast[j + 2] = px[k + 2];
+async function detectFrame(now) {
+  busy = true;
+  const engine = ai, id = sourceId, camX = cam.x, camY = cam.y;
+  let timer;
+  try {
+    wctx.drawImage(video, 0, 0, SIZE, SIZE);
+    const rgba = wctx.getImageData(0, 0, SIZE, SIZE).data;
+    const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Timed out')), 20000); });
+    const found = await Promise.race([engine.detect(rgba, SIZE, settings.confidence * 0.6), timeout]);
+    if (id !== sourceId || engine !== ai) return;
+    const gap = lastSent ? (now - lastSent) / 1000 : 0.1;
+    lastSent = now;
+    interval += (Math.min(gap, 2) - interval) * 0.2;
+    latency += (Math.min((performance.now() - now) / 1000, 2) - latency) * 0.2;
+    for (const d of found) { d.x -= camX; d.y -= camY; }
+    updateTracks(found, gap);
+    resultCount++;
+    if (!detecting) { detecting = true; showStatus(); }
+  } catch (e) {
+    if (engine === ai && aiState === 'ready') recoverAI(e);
+  } finally {
+    clearTimeout(timer);
+    busy = false;
   }
-  noise.fill(2); lastMoved.fill(-9); mask.fill(0);
-  modelReady = true;
 }
 
-// Median change of one colour channel. Removes auto-exposure and lighting shifts.
-function channelShift(px, c) {
-  hist.fill(0);
-  let total = 0;
-  for (let i = c % 2; i < N; i += 3, total++) hist[Math.round(px[i * 4 + c] - bg[i * 3 + c]) + 255]++;
-  let seen = 0, v = 0;
-  while ((seen += hist[v]) * 2 < total) v++;
-  return v - 255;
-}
+/* ---------- Camera movement: measured so boxes can move with the picture ----------
+   This never creates a box; only the AI does that. It slides a small grey copy of
+   an earlier frame over the current one to find where the two line up best. Boxes
+   are stored relative to the scene, so they stay attached to it between two AI
+   results, even on a slow phone. */
 
-// Keep a pixel only when most of its 3x3 neighbourhood also changed.
-function removeSpeckle(src, dst) {
-  dst.fill(0);
-  for (let y = 1; y < H - 1; y++) {
-    for (let x = 1, i = y * W + 1; x < W - 1; x++, i++) {
-      if (src[i - W - 1] + src[i - W] + src[i - W + 1] + src[i - 1] + src[i] + src[i + 1] +
-          src[i + W - 1] + src[i + W] + src[i + W + 1] >= 5) dst[i] = 1;
+const PW = 160, PH = 120;
+const panCanvas = document.createElement('canvas');
+panCanvas.width = PW; panCanvas.height = PH;
+const pctx = panCanvas.getContext('2d', { willReadFrequently: true });
+const cam = { x: 0, y: 0 };    // how far the scene has slid, as a share of the frame
+let reference = null;          // { fine, coarse, x, y, dx, dy }
+
+// Average difference between two grey images when b has slid by (dx, dy). Large
+// differences are capped, so people and cars moving about don't sway the result.
+function mismatch(a, b, w, h, dx, dy) {
+  const x0 = Math.max(0, -dx), x1 = Math.min(w, w - dx), y0 = Math.max(0, -dy), y1 = Math.min(h, h - dy);
+  let sum = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let i = y * w + x0, end = y * w + x1, o = dy * w + dx; i < end; i++) {
+      const d = Math.abs(a[i] - b[i + o]);
+      sum += d < 30 ? d : 30;
     }
   }
+  return sum / ((x1 - x0) * (y1 - y0));
 }
 
-// Grow the mask by r pixels so that nearby fragments join into one object.
-function grow(src, dst, r) {
-  for (let y = 0; y < H; y++) {
-    const o = y * W;
-    for (let x = 0, reach = -1; x < W; x++) { if (src[o + x]) reach = x + r; tmp[o + x] = x <= reach ? 1 : 0; }
-    for (let x = W - 1, reach = W; x >= 0; x--) { if (src[o + x]) reach = x - r; if (x >= reach) tmp[o + x] = 1; }
+function followCamera() {
+  pctx.drawImage(video, 0, 0, PW, PH);
+  const px = pctx.getImageData(0, 0, PW, PH).data;
+  const fine = new Float32Array(PW * PH), cw = PW / 4, ch = PH / 4, coarse = new Float32Array(cw * ch);
+  let mean = 0;
+  for (let i = 0; i < fine.length; i++) mean += fine[i] = (px[i * 4] + 2 * px[i * 4 + 1] + px[i * 4 + 2]) / 4;
+  mean /= fine.length;
+  for (let i = 0; i < fine.length; i++) {
+    fine[i] -= mean;                         // ignore exposure changes
+    coarse[((i / PW) >> 2) * cw + ((i % PW) >> 2)] += fine[i] / 16;
   }
-  for (let x = 0; x < W; x++) {
-    for (let y = 0, reach = -1; y < H; y++) { const i = y * W + x; if (tmp[i]) reach = y + r; dst[i] = y <= reach ? 1 : 0; }
-    for (let y = H - 1, reach = H; y >= 0; y--) { const i = y * W + x; if (tmp[i]) reach = y - r; if (y >= reach) dst[i] = 1; }
-  }
-}
-
-function detect(now) {
-  if (!video.videoWidth || video.readyState < 2) return;
-  const started = performance.now();
-  const wanted = longSide / Math.max(video.videoWidth, video.videoHeight);
-  if (W !== Math.max(16, Math.round(video.videoWidth * wanted)) ||
-      H !== Math.max(16, Math.round(video.videoHeight * wanted))) allocate();
-
-  const dt = (now - lastDetect) / 1000;
-  if (dt <= 0.004) return;
-  lastDetect = now;
-  wctx.drawImage(video, 0, 0, W, H);
-  const px = wctx.getImageData(0, 0, W, H).data;
-  if (!modelReady || dt > 1) { learnFrom(px); return; }
-  clock += dt;
-
-  // 1. Which pixels differ from the background, and which are changing right now?
-  const T = settings.threshold, Tm = Math.max(6, T * 0.6);
-  const s0 = channelShift(px, 0), s1 = channelShift(px, 1), s2 = channelShift(px, 2);
-  const kFast = 1 - Math.exp(-dt / 0.15);
-  let changed = 0;
-  for (let i = 0, j = 0, k = 0; i < N; i++, j += 3, k += 4) {
-    const r = px[k], g = px[k + 1], b = px[k + 2];
-    const d = Math.max(Math.abs(r - bg[j] - s0), Math.abs(g - bg[j + 1] - s1), Math.abs(b - bg[j + 2] - s2));
-    const f0 = r - fast[j], f1 = g - fast[j + 1], f2 = b - fast[j + 2];
-    const f = Math.max(Math.abs(f0), Math.abs(f1), Math.abs(f2));
-    fast[j] += f0 * kFast; fast[j + 1] += f1 * kFast; fast[j + 2] += f2 * kFast;
-    const n = noise[i];
-    const on = d > T + 2.5 * n;
-    raw[i] = on ? 1 : 0;
-    if (on) changed++;
-    if (on && f > Tm + 2 * n) lastMoved[i] = clock;
-    noise[i] = n + (Math.min(d, 12) - n) * (1 - Math.exp(-dt / (on ? 20 : 3)));
-  }
-
-  // Nearly everything changed: a scene cut or a moved camera. Start over.
-  if (changed > N * 0.7) { learnFrom(px); updateTracks([], dt); shaky(now, true); return; }
-  shaky(now, changed > N * 0.4);
-
-  // 2. Clean up, join fragments, and find connected groups.
-  removeSpeckle(raw, mask);
-  grow(mask, grown, Math.max(1, Math.round(longSide / 110)));
-  const kBg = 1 - Math.exp(-dt / 3), kStill = 1 - Math.exp(-dt / 0.8);
-  const kHeld = 1 - Math.exp(-dt / 2), kMoving = 1 - Math.exp(-dt / 25);
-  const boxes = [];
-  for (let seed = 0; seed < N; seed++) {
-    if (grown[seed] !== 1) continue;
-    let head = 0, tail = 0, area = 0, moving = 0, x0 = W, y0 = H, x1 = -1, y1 = -1;
-    stack[tail++] = seed; grown[seed] = 2;
-    while (head < tail) {
-      const p = stack[head++], x = p % W, y = (p / W) | 0;
-      if (mask[p]) {
-        area++;
-        if (clock - lastMoved[p] < MOTION_MEMORY) moving++;
-        if (x < x0) x0 = x; if (x > x1) x1 = x;
-        if (y < y0) y0 = y; if (y > y1) y1 = y;
-      }
-      if (x > 0 && grown[p - 1] === 1) { grown[p - 1] = 2; stack[tail++] = p - 1; }
-      if (x < W - 1 && grown[p + 1] === 1) { grown[p + 1] = 2; stack[tail++] = p + 1; }
-      if (y > 0 && grown[p - W] === 1) { grown[p - W] = 2; stack[tail++] = p - W; }
-      if (y < H - 1 && grown[p + W] === 1) { grown[p + W] = 2; stack[tail++] = p + W; }
+  if (reference) {
+    // Search widely at low resolution, around where the last search ended...
+    const gx = Math.round(reference.dx / 4), gy = Math.round(reference.dy / 4);
+    let best = Infinity, bx = 0, by = 0;
+    for (let y = gy - 4; y <= gy + 4; y++) for (let x = gx - 5; x <= gx + 5; x++) {
+      const m = mismatch(reference.coarse, coarse, cw, ch, x, y);
+      if (m < best) { best = m; bx = x; by = y; }
     }
-    // Something that differs from the background but is not moving (it stopped, or it
-    // left a gap behind) gets no box and is quickly absorbed into the background.
-    const isMoving = moving >= Math.max(4, area * 0.04);
-    for (let q = 0; q < tail; q++) {
-      const p = stack[q];
-      if (!raw[p]) continue;
-      blend(px, p, !isMoving ? kStill : clock - lastMoved[p] > 2 ? kHeld : kMoving);
+    // ...then step downhill at full resolution.
+    const at = new Map();
+    const cost = (x, y) => {
+      const key = x * 1000 + y;
+      if (!at.has(key)) at.set(key, mismatch(reference.fine, fine, PW, PH, x, y));
+      return at.get(key);
+    };
+    let x = bx * 4, y = by * 4;
+    for (let step = 2, n = 0; step >= 1 && n < 12; n++) {
+      let nx = x, ny = y;
+      for (const [i, j] of [[-step, 0], [step, 0], [0, -step], [0, step]]) if (cost(x + i, y + j) < cost(nx, ny)) { nx = x + i; ny = y + j; }
+      if (nx === x && ny === y) step >>= 1;
+      x = nx; y = ny;
     }
-    if (isMoving) boxes.push({ x0, y0, x1: x1 + 1, y1: y1 + 1 });
-  }
-  // 3. Everything unchanged feeds the running average.
-  for (let p = 0; p < N; p++) if (!raw[p] || !grown[p]) blend(px, p, kBg);
-
-  mergeBoxes(boxes);
-  updateTracks(boxes
-    .filter(b => (b.x1 - b.x0) * (b.y1 - b.y0) >= settings.minArea * N)
-    .map(b => ({ x: b.x0 / W, y: b.y0 / H, w: (b.x1 - b.x0) / W, h: (b.y1 - b.y0) / H })), dt);
-
-  // Work at a lower resolution if this device can't keep up.
-  slowMs += (performance.now() - started - slowMs) * 0.05;
-  if (slowMs > 12 && longSide > 160) { longSide = longSide === 320 ? 240 : 160; slowMs = 0; }
-}
-
-function blend(px, p, k) {
-  const j = p * 3, q = p * 4;
-  bg[j] += (px[q] - bg[j]) * k;
-  bg[j + 1] += (px[q + 1] - bg[j + 1]) * k;
-  bg[j + 2] += (px[q + 2] - bg[j + 2]) * k;
-}
-
-// Join boxes that sit mostly inside one another, or stacked parts such as torso and legs.
-function mergeBoxes(list) {
-  const gap = H * 0.025;
-  for (let again = true; again;) {
-    again = false;
-    for (let i = 0; i < list.length && !again; i++) {
-      for (let j = i + 1; j < list.length; j++) {
-        const a = list[i], b = list[j];
-        const ox = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
-        const oy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
-        const smallW = Math.min(a.x1 - a.x0, b.x1 - b.x0);
-        const small = Math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0));
-        const inside = ox > 0 && oy > 0 && ox * oy > small * 0.5;
-        const stacked = ox > smallW * 0.6 && oy > -gap;
-        if (!inside && !stacked) continue;
-        a.x0 = Math.min(a.x0, b.x0); a.y0 = Math.min(a.y0, b.y0);
-        a.x1 = Math.max(a.x1, b.x1); a.y1 = Math.max(a.y1, b.y1);
-        list.splice(j, 1);
-        again = true;
-        break;
-      }
+    // Only trust a match that is close (not a scene cut or heavy blur).
+    if (cost(x, y) < 9) {
+      const between = (l, m, r) => (l - r) / (2 * Math.max(l + r - 2 * m, 1e-6));
+      reference.dx = x; reference.dy = y;
+      cam.x = reference.x + (x + between(cost(x - 1, y), cost(x, y), cost(x + 1, y))) / PW;
+      cam.y = reference.y + (y + between(cost(x, y - 1), cost(x, y), cost(x, y + 1))) / PH;
+      if (Math.abs(x) < 24 && Math.abs(y) < 18) return;
     }
   }
+  reference = { fine, coarse, x: cam.x, y: cam.y, dx: 0, dy: 0 };
 }
 
-/* ---------- Tracker: keeps an ID on each object ---------- */
+/* ---------- Tracker: matches boxes between frames so they glide ---------- */
 
-let tracks = [], nextId = 1;
+const settings = { confidence: 0.5, humans: true, vehicles: true, animals: true };
+const SMOOTH = 0.1;            // seconds; time constant of the box easing
+let tracks = [];
 
 function matchCost(t, d) {
+  if (t.group !== d.group) return Infinity;
   // Compare with where the object should be by now.
   const px = t.x + t.vx * t.gap, py = t.y + t.vy * t.gap;
-  const ox = Math.min(px + t.w, d.x + d.w) - Math.max(px, d.x);
-  const oy = Math.min(py + t.h, d.y + d.h) - Math.max(py, d.y);
-  if (ox > 0 && oy > 0) {
-    const both = ox * oy, iou = both / (t.w * t.h + d.w * d.h - both);
-    if (iou > 0.05) return 1 - iou;
-  }
-  const dx = (px + t.w / 2 - d.x - d.w / 2) / ((t.w + d.w) / 2);
-  const dy = (py + t.h / 2 - d.y - d.h / 2) / ((t.h + d.h) / 2);
-  const dist = Math.hypot(dx, dy);
-  return dist < 1.5 ? 1 + dist : Infinity;
+  const w = Math.min(px + t.w, d.x + d.w) - Math.max(px, d.x);
+  const h = Math.min(py + t.h, d.y + d.h) - Math.max(py, d.y);
+  const both = w > 0 && h > 0 ? w * h : 0;
+  const iou = both / (t.w * t.h + d.w * d.h - both);
+  // Same class: anywhere nearby. Car/truck style mix-ups: only when well overlapped.
+  if (t.name !== d.name) return iou > 0.4 ? 1.5 - iou : Infinity;
+  if (iou > 0.1) return 1 - iou;
+  const dist = Math.hypot((px + t.w / 2 - d.x - d.w / 2) / ((t.w + d.w) / 2),
+                          (py + t.h / 2 - d.y - d.h / 2) / ((t.h + d.h) / 2));
+  const ratio = (t.w * t.h) / (d.w * d.h);
+  return dist < 1 && ratio > 0.4 && ratio < 2.5 ? 1 + dist : Infinity;
 }
 
 function updateTracks(found, dt) {
-  const pairs = [];
-  const before = tracks.filter(t => t.id).map(t => ({ x: t.x, y: t.y, w: t.w, h: t.h }));
+  const limit = settings.confidence, pairs = [];
   for (const t of tracks) {
-    t.gap += dt;
+    t.gap += dt; t.weak += dt;
     for (const d of found) {
-      const cost = matchCost(t, d) + (t.id ? 0 : 0.2);
+      const cost = matchCost(t, d);
       if (cost < Infinity) pairs.push({ t, d, cost });
     }
   }
   pairs.sort((a, b) => a.cost - b.cost);
-  const usedT = new Set(), usedD = new Set();
+  const used = new Set();
   for (const { t, d } of pairs) {
-    if (usedT.has(t) || usedD.has(d)) continue;
-    usedT.add(t); usedD.add(d);
-    const k = 1 - Math.exp(-t.gap / 0.2);
+    if (used.has(t) || used.has(d)) continue;
+    used.add(t); used.add(d);
+    const k = 1 - Math.exp(-t.gap / 0.25);
     t.vx += ((d.x + d.w / 2 - t.x - t.w / 2) / t.gap - t.vx) * k;
     t.vy += ((d.y + d.h / 2 - t.y - t.h / 2) / t.gap - t.vy) * k;
-    t.x = d.x; t.y = d.y; t.w = d.w; t.h = d.h;
-    t.age += t.gap; t.hits++; t.gap = 0;
-    // A blip must last a moment before it earns a number and a box.
-    if (!t.id && t.hits >= 3 && t.age >= 0.12) {
-      t.id = nextId++;
-      t.show = { x: t.x, y: t.y, w: t.w, h: t.h };
+    t.x = d.x; t.y = d.y; t.w = d.w; t.h = d.h; t.gap = 0;
+    // A weaker sighting may keep a known box in place, but never sets its label.
+    if (d.score >= limit) {
+      t.weak = 0; t.hits++;
+      t.votes[d.name] = (t.votes[d.name] || 0) * 0.9 + d.score;
+      if (t.votes[d.name] >= (t.votes[t.name] || 0)) t.name = d.name;
+      t.score += (d.score - t.score) * 0.4;
     }
   }
   for (const d of found) {
-    if (usedD.has(d)) continue;
-    // Something that splits off from a tracked group is already known to be real.
-    const cx = d.x + d.w / 2, cy = d.y + d.h / 2;
-    const split = before.some(b => cx > b.x && cx < b.x + b.w && cy > b.y && cy < b.y + b.h);
-    tracks.push({ ...d, vx: 0, vy: 0, id: 0, hits: split ? 2 : 1, age: split ? 0.12 : 0, gap: 0, alpha: 0, show: null });
+    if (used.has(d) || d.score < limit) continue;
+    tracks.push({ ...d, vx: 0, vy: 0, gap: 0, weak: 0, hits: 1, alpha: 0, votes: { [d.name]: d.score },
+                  show: { x: d.x, y: d.y, w: d.w, h: d.h } });
   }
-  tracks = tracks.filter(t => {
-    const atEdge = t.x < 0.015 || t.y < 0.015 || t.x + t.w > 0.985 || t.y + t.h > 0.985;
-    return t.gap < (!t.id ? 0.1 : atEdge ? 0.2 : 0.5);
-  });
+  const hold = Math.min(1.5, Math.max(0.4, interval * 2.5));
+  tracks = tracks.filter(t => t.gap < (t.hits > 1 ? hold : interval * 1.5) && t.weak < 1.2);
 }
 
-/* ---------- Drawing ---------- */
+// One uncertain sighting is not enough for a box, unless the device is slow.
+const isVisible = t => settings[t.group] && t.score >= settings.confidence &&
+  (t.hits > 1 || interval > 0.3 || t.score > settings.confidence + 0.25);
+
+/* ---------- Drawing (requestAnimationFrame only) ---------- */
 
 let viewW = 0, viewH = 0, dpr = 1;
-function resize() {
+new ResizeObserver(() => {
   viewW = stage.clientWidth; viewH = stage.clientHeight;
   dpr = Math.min(window.devicePixelRatio || 1, 2);
   overlay.width = Math.round(viewW * dpr);
   overlay.height = Math.round(viewH * dpr);
-}
-new ResizeObserver(resize).observe(stage);
+}).observe(stage);
 
 function draw(dt) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -425,119 +568,116 @@ function draw(dt) {
   const scale = Math.min(viewW / video.videoWidth, viewH / video.videoHeight);
   const vw = video.videoWidth * scale, vh = video.videoHeight * scale;
   const left = (viewW - vw) / 2, top = (viewH - vh) / 2;
-  const tau = settings.smoothTau;
-  const k = tau > 0 ? 1 - Math.exp(-dt / tau) : 1;
-  ctx.font = '600 11px ui-monospace, "SF Mono", Menlo, Consolas, "Roboto Mono", monospace';
+  const k = 1 - Math.exp(-dt / SMOOTH);
+  // Aim ahead by the AI's delay, so boxes stay on objects that move by themselves.
+  const lead = Math.min(0.3, latency + interval / 2 + SMOOTH * 0.8);
+  ctx.font = '600 12px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
   ctx.textBaseline = 'middle';
-  ctx.lineJoin = 'miter';
+  ctx.lineWidth = 2;
 
   let shown = 0;
   for (const t of tracks) {
-    if (!t.id) continue;
-    shown++;
+    if (!isVisible(t)) continue;
     const s = t.show;
     if (!video.paused) {
-      // Lerp towards the target. Aiming slightly ahead cancels the lag that easing adds.
-      const lead = t.gap < 0.15 ? tau * 0.8 : 0;
-      s.x += (t.x + t.vx * lead - s.x) * k;
-      s.y += (t.y + t.vy * lead - s.y) * k;
+      const ahead = t.hits > 2 ? lead : 0;
+      s.x += (t.x + t.vx * ahead - s.x) * k;
+      s.y += (t.y + t.vy * ahead - s.y) * k;
       s.w += (t.w - s.w) * k;
       s.h += (t.h - s.h) * k;
-      t.alpha += ((t.gap > 0.25 ? 0 : 1) - t.alpha) * (1 - Math.exp(-dt / 0.08));
+      const fading = t.gap > Math.max(0.25, interval * 1.5);
+      t.alpha += ((fading ? 0 : 1) - t.alpha) * (1 - Math.exp(-dt / 0.06));
     }
-    const x0 = Math.max(0.001, s.x), y0 = Math.max(0.001, s.y);
-    const x = left + x0 * vw, y = top + y0 * vh;
-    const w = (Math.min(0.999, s.x + s.w) - x0) * vw, h = (Math.min(0.999, s.y + s.h) - y0) * vh;
+    const sx = s.x + cam.x, sy = s.y + cam.y;
+    const x0 = Math.max(0, sx) * vw + 1, y0 = Math.max(0, sy) * vh + 1;
+    const w = Math.min(1, sx + s.w) * vw - 1 - x0, h = Math.min(1, sy + s.h) * vh - 1 - y0;
     if (w <= 0 || h <= 0) continue;
-
-    ctx.globalAlpha = t.alpha * 0.22;
-    ctx.strokeStyle = '#39ff14';
-    ctx.lineWidth = 6;
-    ctx.strokeRect(x, y, w, h);
+    shown++;
+    const x = left + x0, y = top + y0;
     ctx.globalAlpha = t.alpha;
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#00FF00';
     ctx.strokeRect(x, y, w, h);
 
-    const text = 'MOTION #' + t.id, tw = ctx.measureText(text).width + 10;
+    const text = t.name + ' ' + Math.round(t.score * 100) + '%', tw = ctx.measureText(text).width + 10;
     const lx = Math.max(left, Math.min(x - 1, left + vw - tw));
-    const ly = y - 20 >= top ? y - 20 : y + 3;
-    ctx.fillStyle = 'rgba(8, 10, 9, .72)';
-    ctx.fillRect(lx, ly, tw, 17);
-    ctx.fillStyle = '#39ff14';
-    ctx.fillText(text, lx + 5, ly + 9);
+    const ly = y - 19 >= top ? y - 19 : y + 1;
+    ctx.fillStyle = '#00FF00';
+    ctx.fillRect(lx, ly, tw, 18);
+    ctx.fillStyle = '#000';
+    ctx.fillText(text, lx + 5, ly + 9.5);
   }
   ctx.globalAlpha = 1;
   return shown;
 }
 
-/* ---------- Main loop ---------- */
-
-let lastDraw = 0, frames = 0, fpsSince = 0, lastTime = -1;
-const hasFrameCallback = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
-
+let lastDraw = 0, statsSince = 0;
 function loop(now) {
   requestAnimationFrame(loop);
-  const active = source && !video.paused;
-  if (active && !hasFrameCallback && video.currentTime !== lastTime) {
-    lastTime = video.currentTime;
-    detect(now);
+  const active = source && !video.paused && video.readyState >= 2 && video.videoWidth;
+  if (active && video.currentTime !== lastFrameTime) {
+    lastFrameTime = video.currentTime;
+    followCamera();
+    if (ai && aiState === 'ready' && !busy) detectFrame(performance.now());
   }
   const shown = draw(Math.min(0.1, (now - lastDraw) / 1000));
   lastDraw = now;
-  if ($('count').textContent !== String(shown)) $('count').textContent = shown;
-  frames++;
-  if (now - fpsSince >= 500) {
-    $('fps').textContent = active ? Math.round(frames * 1000 / (now - fpsSince)) : 0;
-    frames = 0; fpsSince = now;
+  if (now - statsSince >= 500) {
+    const rate = resultCount * 1000 / (now - statsSince);
+    $('stats').hidden = !detecting;
+    $('stats').textContent = shown + (shown === 1 ? ' object' : ' objects') +
+      (active ? ', ' + (rate < 3 ? rate.toFixed(1) : Math.round(rate)) + ' checks/s' : '');
+    resultCount = 0; statsSince = now;
   }
 }
 requestAnimationFrame(loop);
 
-if (hasFrameCallback) {
-  // Analyse each video frame exactly once, whatever the screen's refresh rate.
-  const onFrame = now => {
-    video.requestVideoFrameCallback(onFrame);
-    if (source && !video.paused) detect(now);
-  };
-  video.requestVideoFrameCallback(onFrame);
+/* ---------- Status and messages ---------- */
+
+let loadProgress = 0, detecting = false;
+function showStatus() {
+  let text, state = '';
+  if (aiState === 'loading') text = 'Loading AI model...' + (loadProgress > 0 && loadProgress < 1 ? ' ' + Math.round(loadProgress * 100) + '%' : '');
+  else if (aiState === 'failed') { text = 'AI model failed'; state = 'error'; }
+  else if (!source) text = 'AI model ready';
+  else if (source === 'file' && video.paused) text = 'Paused';
+  else if (detecting) { text = 'Detecting...'; state = 'live'; }
+  else text = source === 'camera' ? 'Camera ready' : 'Video ready';
+  if ($('status').textContent !== text) $('status').textContent = text;
+  $('status').dataset.state = state;
 }
 
-/* ---------- Sources and controls ---------- */
-
-let source = null;            // null | 'camera' | 'file'
-let stream = null, fileUrl = null, request = 0;
-let facing = 'environment', deviceId = null;
-
-let messageTimer = 0, messageKind = '';
-function say(text, ms = 0, kind = '') {
+let messageTimer = 0;
+function say(text, { ms = 0, retry = false } = {}) {
   clearTimeout(messageTimer);
-  messageKind = kind;
-  $('message').textContent = text;
+  $('messageText').textContent = text;
+  $('retryBtn').hidden = !retry;
   $('message').hidden = !text;
   if (text && ms) messageTimer = setTimeout(() => say(''), ms);
 }
-function shaky(now, isBusy) {
-  if (!isBusy) { busySince = 0; return; }
-  if (!busySince) busySince = now;
-  else if (now - busySince > 1000 && (!messageKind || messageKind === 'shaky')) {
-    say('Most of the picture is changing. Keep the camera still.', 2500, 'shaky');
-  }
-}
 
-function forget() { modelReady = false; tracks = []; busySince = 0; }
+/* ---------- Camera and video file ---------- */
 
-function refreshButtons() {
-  $('cameraBtn').textContent = source === 'camera' ? 'Stop camera' : 'Start camera';
+let source = null;             // null | 'camera' | 'file'
+let stream = null, fileUrl = null, facing = 'environment', deviceId = null;
+const isTouch = matchMedia('(pointer: coarse)').matches;
+
+function refresh() {
+  $('cameraBtn').textContent = source === 'camera' ? 'Stop camera' : 'Live camera';
   $('cameraBtn').classList.toggle('primary', !source);
-  $('playBtn').disabled = !source;
-  $('playBtn').textContent = source && video.paused ? 'Play' : 'Pause';
+  $('flipBtn').textContent = !isTouch ? 'Next camera' : facing === 'environment' ? 'Front camera' : 'Rear camera';
+  $('playBtn').hidden = source !== 'file';
+  $('playBtn').textContent = video.paused ? 'Play' : 'Pause';
   $('empty').hidden = !!source;
   video.style.visibility = source ? '' : 'hidden';
+  showStatus();
 }
 
+function forget() { sourceId++; tracks = []; lastSent = 0; lastFrameTime = -1; reference = null; cam.x = cam.y = 0; }
+
 function stop() {
-  request++;
+  forget();
   source = null;
+  detecting = false;
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null;
   video.pause();
@@ -547,63 +687,63 @@ function stop() {
   if (fileUrl) URL.revokeObjectURL(fileUrl);
   fileUrl = null;
   $('flipBtn').hidden = true;
-  forget();
-  nextId = 1;
-  $('fps').textContent = 0;
-  frames = 0; fpsSince = performance.now();
-  say('');
-  refreshButtons();
+  if (aiState !== 'failed') say('');
+  refresh();
 }
 
-const cameraErrors = {
-  NotAllowedError: 'Camera access is blocked. Allow it in your browser’s site settings, then try again.',
-  NotFoundError: 'No camera found. Connect one, or upload a video instead.',
-  NotReadableError: 'The camera is in use by another app. Close that app, then try again.'
-};
+function cameraProblem(e) {
+  const blockedBySystem = /system/i.test(e.message || '');
+  if (e.name === 'NotAllowedError' && !blockedBySystem) return 'Camera access is blocked. Allow the camera for this site in your browser’s settings, then try again.';
+  if (e.name === 'NotAllowedError') return 'Your computer is blocking the camera. On a Mac, open System Settings, Privacy & Security, Camera, turn on this browser, then restart it.';
+  if (e.name === 'NotFoundError') return 'No camera found. Check that one is connected. On a Mac, also check System Settings, Privacy & Security, Camera, and turn on this browser.';
+  if (e.name === 'NotReadableError') return 'The camera is in use by another app. Close that app, then try again.';
+  return 'The camera could not start. Try again, or upload a video.';
+}
 
 async function startCamera() {
   stop();
-  const mine = request;
+  const mine = sourceId;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    say('The camera only works on a secure (https) page. You can still upload a video.');
+    say(/^https?:$/.test(location.protocol)
+      ? 'This browser can’t use the camera here. Open the page’s https address in Chrome or Safari.'
+      : 'The camera is blocked because this page was opened as a file. Open its https web address instead. Uploading a video still works.');
     return;
   }
   say('Waiting for the camera…');
   try {
-    const size = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60, min: 15 } };
     const pick = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: facing } };
     let s;
     try {
-      s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { ...size, ...pick } });
+      s = await navigator.mediaDevices.getUserMedia({
+        audio: false, video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...pick }
+      });
     } catch (e) {
-      if (e.name !== 'OverconstrainedError') throw e;
+      if (e.name !== 'OverconstrainedError' && e.name !== 'NotFoundError') throw e;
       deviceId = null;
       s = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
     }
-    if (mine !== request) { s.getTracks().forEach(t => t.stop()); return; }
+    if (mine !== sourceId) { s.getTracks().forEach(t => t.stop()); return; }
     stream = s;
     source = 'camera';
     s.getVideoTracks()[0].addEventListener('ended', () => {
       if (stream === s) { stop(); say('The camera was disconnected.'); }
     });
     video.srcObject = s;
-    refreshButtons();
-    await video.play();
-    if (mine !== request) return;
     say('');
-    refreshButtons();
+    refresh();
+    await video.play();
     const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
-    if (mine === request) $('flipBtn').hidden = cams.length < 2;
+    if (mine === sourceId) $('flipBtn').hidden = cams.length < 2;
   } catch (e) {
-    if (mine !== request) return;
+    if (mine !== sourceId) return;
     stop();
-    say(cameraErrors[e.name] || 'The camera could not start. Try again, or upload a video.');
+    say(cameraProblem(e));
   }
 }
 
-async function switchCamera() {
-  if (matchMedia('(pointer: coarse)').matches) {
-    facing = facing === 'environment' ? 'user' : 'environment';     // phones: back / front
+async function flipCamera() {
+  if (isTouch) {
+    facing = facing === 'environment' ? 'user' : 'environment';
     deviceId = null;
   } else {
     const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
@@ -614,33 +754,29 @@ async function switchCamera() {
   startCamera();
 }
 
-function openFile(file) {
-  stop();
-  source = 'file';
-  fileUrl = URL.createObjectURL(file);
-  video.src = fileUrl;
-  refreshButtons();
-  play();
-}
-
 function play() {
-  video.play().catch(e => {
-    if (e.name === 'NotAllowedError') say('Press Play to start the video.', 4000);
-  });
+  video.play().catch(e => { if (e.name === 'NotAllowedError') say('Press Play to start the video.', { ms: 4000 }); });
 }
 
 $('cameraBtn').addEventListener('click', () => source === 'camera' ? stop() : startCamera());
-$('flipBtn').addEventListener('click', switchCamera);
+$('flipBtn').addEventListener('click', flipCamera);
 $('uploadBtn').addEventListener('click', () => $('file').click());
 $('file').addEventListener('change', e => {
   const file = e.target.files[0];
   e.target.value = '';                 // so the same file can be chosen again
-  if (file) openFile(file);
+  if (!file) return;
+  stop();
+  source = 'file';
+  fileUrl = URL.createObjectURL(file);
+  video.src = fileUrl;
+  refresh();
+  play();
 });
 $('playBtn').addEventListener('click', () => video.paused ? play() : video.pause());
-video.addEventListener('play', refreshButtons);
-video.addEventListener('pause', refreshButtons);
-video.addEventListener('ended', () => {      // loop uploaded videos, relearning the background
+$('retryBtn').addEventListener('click', () => { say(''); startAI(); });
+video.addEventListener('play', refresh);
+video.addEventListener('pause', refresh);
+video.addEventListener('ended', () => {        // loop uploaded videos
   if (source !== 'file') return;
   forget();
   video.currentTime = 0;
@@ -651,7 +787,18 @@ video.addEventListener('error', () => {
   stop();
   say('This browser can’t play that video. Try an .mp4 (H.264) or .webm file.');
 });
-refreshButtons();
+
+function readControls() {
+  settings.confidence = +$('confidence').value;
+  settings.humans = $('showHumans').checked;
+  settings.vehicles = $('showVehicles').checked;
+  settings.animals = $('showAnimals').checked;
+  $('confidenceOut').value = settings.confidence.toFixed(2);
+}
+for (const id of ['confidence', 'showHumans', 'showVehicles', 'showAnimals']) $(id).addEventListener('input', readControls);
+readControls();
+refresh();
+startAI();
 })();
 </script>
 </body>
