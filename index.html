@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- Version 4: RF-DETR model (Hugging Face), COCO-SSD as fallback, one box per object -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -8,7 +9,7 @@
 <title>People, Vehicle and Animal Detector</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0d0c'/%3E%3Crect x='7' y='9' width='18' height='14' fill='none' stroke='%2300ff00' stroke-width='3'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
-<link rel="preconnect" href="https://storage.googleapis.com" crossorigin>
+<link rel="preconnect" href="https://huggingface.co" crossorigin>
 <style>
   :root {
     --bg: #0b0d0c;
@@ -34,13 +35,13 @@
 
   #stage { position: relative; flex: 1 1 0; min-height: 0; overflow: hidden; background: #000; }
   #video, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
-  #video { object-fit: contain; }
+  #video, #overlay { object-fit: contain; }
   #overlay { pointer-events: none; }
 
   #hud {
     position: absolute;
     top: calc(12px + env(safe-area-inset-top)); left: calc(12px + env(safe-area-inset-left));
-    padding: 8px 12px; background: rgba(8, 10, 9, .78); border-radius: 4px;
+    display: flex; gap: 10px; padding: 6px 14px; background: rgba(8, 10, 9, .78); border-radius: 99px;
     font: 12px/1.5 var(--mono); font-variant-numeric: tabular-nums; pointer-events: none;
   }
   #status::before {
@@ -57,6 +58,8 @@
   }
   #empty h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; text-wrap: balance; }
   #empty p { margin: 0 auto; max-width: 42ch; color: var(--muted); text-wrap: pretty; }
+
+  #empty #version { margin-top: 14px; font: 12px/1.5 var(--mono); }
 
   #message {
     position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
@@ -120,9 +123,10 @@
   <div id="empty">
     <h1>Start the camera or upload a video</h1>
     <p>People, vehicles and animals get a green box, even while the camera moves. Your video stays on this device.</p>
+    <p id="version">Version 4</p>
   </div>
   <div id="hud">
-    <div id="status" role="status">Loading AI model...</div>
+    <div id="status">Loading AI model...</div>
     <div id="stats" hidden></div>
   </div>
   <div id="message" role="alert" hidden><span id="messageText"></span><br><button id="retryBtn" type="button" hidden>Try again</button></div>
@@ -141,8 +145,8 @@
     <label><input type="checkbox" id="showVehicles" checked>Vehicles</label>
     <label><input type="checkbox" id="showAnimals" checked>Animals</label>
   </div>
-  <label id="confidenceRow" for="confidence">Confidence threshold <output id="confidenceOut">0.50</output>
-    <input id="confidence" type="range" min="0.2" max="0.95" step="0.01" value="0.5"></label>
+  <label id="confidenceRow" for="confidence">Confidence threshold <output id="confidenceOut">0.35</output>
+    <input id="confidence" type="range" min="0.15" max="0.85" step="0.01" value="0.35"></label>
 </section>
 
 <script>
@@ -153,14 +157,19 @@ const video = $('video'), overlay = $('overlay'), stage = $('stage');
 const ctx = overlay.getContext('2d');
 
 /* ================================================================
-   AI engine: TensorFlow.js + COCO-SSD
+   AI engine
+
+   1. RF-DETR Nano from Hugging Face, on the graphics chip through WebGPU. It is
+      far more accurate, and is used wherever the browser and device can run it.
+      https://huggingface.co/onnx-community/rfdetr_nano-ONNX (Apache-2.0)
+   2. Otherwise TensorFlow.js + COCO-SSD (mobilenet_v2).
 
    NOTE ON WEBGL AND FALLBACK
-   - Speed order is WebGL (graphics chip), then WebAssembly, then plain
-     JavaScript on the CPU. The first one that loads and passes a test run wins.
-     If WebGL works but is slow, WebAssembly is timed too and the faster is kept.
-   - If WebGL stops working later (phones do this when a tab sleeps), the engine
-     restarts by itself: once more with WebGL, then with the next option.
+   - COCO-SSD tries WebGL first, then WebAssembly, then plain JavaScript on the
+     CPU. The first one that loads and passes a test run wins. If WebGL works but
+     is slow, WebAssembly is timed too and the faster is kept.
+   - If the graphics chip stops working later (phones do this when a tab sleeps),
+     the engine restarts by itself: once more the same way, then the next option.
    - The engine runs in a background worker so the picture and boxes stay smooth
      while the AI is thinking. Browsers without that support run it in the page.
 
@@ -172,7 +181,10 @@ function createEngine() {
   const TF = '@tensorflow/tfjs@4.22.0/dist/tf.min.js';
   const COCO = '@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js';
   const WASM = '@tensorflow/tfjs-backend-wasm@4.22.0/dist/';
-  const MODEL = 'https://storage.googleapis.com/tfjs-models/savedmodel/ssdlite_mobilenet_v2/model.json';
+  const ORT = 'onnxruntime-web@1.31.1/dist/';
+  const RFDETR = 'https://huggingface.co/onnx-community/rfdetr_nano-ONNX/resolve/eae21cee0687a91bcf9fa071605c48d7705d2d91/onnx/model_q4.onnx';
+  const RFDETR_BYTES = 25036973, RFDETR_SIZE = 384;
+  const MODEL = 'https://storage.googleapis.com/tfjs-models/savedmodel/ssd_mobilenet_v2/model.json';
 
   // The only classes that are ever reported: [COCO id, name, group].
   const CLASSES = [
@@ -185,7 +197,7 @@ function createEngine() {
     [22, 'elephant', 'animals'], [23, 'bear', 'animals'], [24, 'zebra', 'animals'],
     [25, 'giraffe', 'animals']
   ];
-  let detector = null, contextLost = false, usingWebGL = true;
+  let detector = null, session = null, contextLost = false, usingGraphics = true;
   let onLost = () => {};       // stops a detection that is waiting on lost graphics
 
   function loadScript(url) {
@@ -206,7 +218,61 @@ function createEngine() {
     throw error;
   }
 
+  async function download(url, bytes, onProgress) {
+    // Kept in the browser's cache, so the next visit starts without a download.
+    let cache = null;
+    try { cache = await caches.open('rf-detr'); } catch (e) { /* private mode */ }
+    const saved = cache && await cache.match(url).catch(() => null);
+    if (saved) return new Uint8Array(await saved.arrayBuffer());
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Download failed: ' + response.status);
+    const data = new Uint8Array(bytes), reader = response.body.getReader();
+    let at = 0;
+    for (let part; !(part = await reader.read()).done; at += part.value.length) {
+      data.set(part.value, at);
+      onProgress(Math.min(0.99, at / bytes));
+    }
+    if (at !== bytes) throw new Error('Download was cut short');
+    if (cache) await cache.put(url, new Response(data)).catch(() => {});
+    return data;
+  }
+
+  // Returns false if this device can't run RF-DETR, or not fast enough.
+  async function startRfDetr(onProgress) {
+    const adapter = self.navigator.gpu && await navigator.gpu.requestAdapter();
+    if (!adapter || (adapter.info && adapter.info.isFallbackAdapter)) return false;
+    const cdn = await fromCdn(ORT + 'ort.webgpu.min.js');
+    ort.env.wasm.wasmPaths = cdn + ORT;
+    ort.env.wasm.numThreads = 1;
+    ort.env.logLevel = 'error';
+    const model = await download(RFDETR, RFDETR_BYTES, onProgress);
+    contextLost = false;
+    session = await ort.InferenceSession.create(model, { executionProviders: ['webgpu'] });
+    const device = await ort.env.webgpu.device;
+    if (device) device.lost.then(() => { contextLost = true; onLost(); });
+    const blank = new Uint8ClampedArray(RFDETR_SIZE * RFDETR_SIZE * 4);
+    await detect(blank, RFDETR_SIZE, 0.5, 0.5);        // prepares the graphics chip
+    const began = performance.now();
+    await detect(blank, RFDETR_SIZE, 0.5, 0.5);
+    if (performance.now() - began < 700) return true;
+    await session.release();
+    session = null;
+    return false;
+  }
+
   async function start(backends, onProgress) {
+    if (backends.includes('webgpu')) {
+      try {
+        if (await startRfDetr(onProgress)) return { backend: 'webgpu', name: 'RF-DETR', size: RFDETR_SIZE };
+      } catch (e) { console.warn('RF-DETR could not start: ' + (e && e.message || e)); }
+      session = null;
+      contextLost = false;
+      backends = backends.filter(b => b !== 'webgpu');
+    }
+    return { backend: await startCocoSsd(backends, onProgress), name: 'COCO-SSD', size: 300 };
+  }
+
+  async function startCocoSsd(backends, onProgress) {
     let weights;
     try {
       if (!self.tf) await fromCdn(TF);
@@ -229,24 +295,24 @@ function createEngine() {
         if (!await tf.setBackend(backend)) continue;
         await tf.ready();
         // load() also does a test run, which prepares the graphics chip.
-        detector = await cocoSsd.load({ modelUrl: tf.io.fromMemory(weights) });
+        detector = await cocoSsd.load({ base: 'mobilenet_v2', modelUrl: tf.io.fromMemory(weights) });
         contextLost = false;
         if (backend === 'webgl') {
           const canvas = tf.backend().gpgpu.gl.canvas;
           canvas.addEventListener('webglcontextlost', () => { contextLost = true; onLost(); });
         }
-        await detect(blank, 300, 0.5);
+        await detect(blank, 300, 0.5, 0.5);
         const began = performance.now();
-        await detect(blank, 300, 0.5);
+        await detect(blank, 300, 0.5, 0.5);
         const ms = performance.now() - began;
         if (!best || ms < best.ms) best = { backend, detector, ms };
-        if (ms < 150) break;
+        if (ms < 250) break;
       } catch (e) { error = e; }
     }
     if (!best) throw error;
     detector = best.detector;
     await tf.setBackend(best.backend);
-    usingWebGL = best.backend === 'webgl';
+    usingGraphics = best.backend === 'webgl';
     return best.backend;
   }
 
@@ -256,35 +322,57 @@ function createEngine() {
     return w > 0 && h > 0 ? w * h / (a.w * a.h + b.w * b.h - w * h) : 0;
   };
 
-  // rgba: size x size pixels. Returns boxes in 0-1 coordinates.
-  // Reads the COCO-SSD network's raw scores rather than calling detect(), which
-  // ties the overlap limit to the score threshold and so drops people in groups.
-  async function detect(rgba, size, minScore) {
-    if (contextLost && usingWebGL) throw new Error('WebGL context lost');
+  // Runs the network. Gives one row of class scores (0-1) and one box per candidate.
+  async function runRfDetr(rgba, size, lost) {
+    const n = size * size, rgb = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      rgb[i] = rgba[i * 4] / 255; rgb[i + n] = rgba[i * 4 + 1] / 255; rgb[i + 2 * n] = rgba[i * 4 + 2] / 255;
+    }
+    const input = new ort.Tensor('float32', rgb, [1, 3, size, size]);
+    const out = await Promise.race([session.run({ pixel_values: input }), lost]);
+    const b = out.pred_boxes.data, boxes = new Float32Array(b.length);
+    for (let i = 0; i < b.length; i += 4) {            // centre + size -> corners
+      boxes[i] = b[i + 1] - b[i + 3] / 2; boxes[i + 1] = b[i] - b[i + 2] / 2;
+      boxes[i + 2] = b[i + 1] + b[i + 3] / 2; boxes[i + 3] = b[i] + b[i + 2] / 2;
+    }
+    return { scores: out.logits.data.map(v => 1 / (1 + Math.exp(-v))), boxes, columns: out.logits.dims[2], firstId: 0 };
+  }
+
+  // Does the job of model.detect(video, 20, 0.25), but reads the network's raw scores.
+  // detect() lets ignored classes (chair, bottle...) use up the 20 places, and drops any
+  // object that overlaps a higher-scoring one, such as a person on a bicycle.
+  async function runCocoSsd(rgba, size, lost) {
     const rgb = new Int32Array(size * size * 3);
     for (let i = 0, j = 0; j < rgb.length; i += 4) { rgb[j++] = rgba[i]; rgb[j++] = rgba[i + 1]; rgb[j++] = rgba[i + 2]; }
     const input = tf.tensor4d(rgb, [1, size, size, 3], 'int32');
-    let output = [], scores, boxes, columns;
+    let output = [];
     try {
-      const lost = new Promise((_, reject) => {
-        onLost = () => { if (usingWebGL) reject(new Error('WebGL context lost')); };
-      });
-      lost.catch(() => {});
       output = await Promise.race([detector.model.executeAsync(input), lost]);
       const scoreT = output.find(t => t.shape[t.shape.length - 1] > 4);
       const boxT = output.find(t => t.shape[t.shape.length - 1] === 4);
-      columns = scoreT.shape[scoreT.shape.length - 1];
-      [scores, boxes] = await Promise.race([Promise.all([scoreT.data(), boxT.data()]), lost]);
+      const [scores, boxes] = await Promise.race([Promise.all([scoreT.data(), boxT.data()]), lost]);
+      return { scores, boxes, columns: scoreT.shape[scoreT.shape.length - 1], firstId: 1 };
     } finally {
       input.dispose();
       tf.dispose(output);
     }
-    if ((contextLost && usingWebGL) || !(scores[0] >= 0)) throw new Error('The backend returned bad data');
+  }
+
+  // rgba: size x size pixels. Returns boxes in 0-1 coordinates.
+  async function detect(rgba, size, minScore, strongScore) {
+    const broken = () => contextLost && usingGraphics;
+    if (broken()) throw new Error('Graphics connection lost');
+    const lost = new Promise((_, reject) => {
+      onLost = () => { if (usingGraphics) reject(new Error('Graphics connection lost')); };
+    });
+    lost.catch(() => {});
+    const { scores, boxes, columns, firstId } = await (session ? runRfDetr : runCocoSsd)(rgba, size, lost);
+    if (broken() || !(scores[0] >= 0) || !(boxes[0] > -9)) throw new Error('The AI returned bad data');
 
     const found = [];
     for (let i = 0, o = 0; o < scores.length; i++, o += columns) {
       let best = null, score = minScore;
-      for (const c of CLASSES) if (scores[o + c[0] - 1] >= score) { score = scores[o + c[0] - 1]; best = c; }
+      for (const c of CLASSES) if (scores[o + c[0] - firstId] >= score) { score = scores[o + c[0] - firstId]; best = c; }
       if (!best) continue;
       // Skip it if the AI thinks a class we ignore (chair, bottle, TV...) fits better.
       let other = false;
@@ -294,21 +382,52 @@ function createEngine() {
       const y1 = Math.min(1, boxes[i * 4 + 2]), x1 = Math.min(1, boxes[i * 4 + 3]);
       if (x1 > x0 && y1 > y0) found.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0, score, name: best[1], group: best[2] });
     }
-    // Keep the best box of each object (a van can score as both car and truck).
+    // First drop near-copies of the same object, then merge its remaining parts.
+    // Strong boxes go first, so a doubtful one can never stretch a good one.
     found.sort((a, b) => b.score - a.score);
     const kept = [];
-    for (const d of found) {
-      if (kept.length < 50 && !kept.some(k => k.group === d.group && overlap(k, d) > 0.5)) kept.push(d);
+    for (const d of found) if (!kept.some(k => k.group === d.group && overlap(k, d) > 0.5)) kept.push(d);
+    const strong = mergeSameClass(kept.filter(d => d.score >= strongScore));
+    const weak = mergeSameClass(kept.filter(d => d.score < strongScore))
+      .filter(w => !strong.some(d => sameObject(d, w)));
+    return strong.concat(weak).slice(0, 20);
+  }
+
+  // Two boxes of one class are the same object when they overlap enough (IoU), or when
+  // much of the smaller lies inside the bigger (a hand or torso inside a person).
+  function sameObject(a, b) {
+    if (a.name !== b.name) return false;
+    const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+    const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+    if (w <= 0 || h <= 0) return false;
+    const contained = w * h / Math.min(a.w * a.h, b.w * b.h);
+    return overlap(a, b) > 0.30 || contained > 0.45;
+  }
+
+  // Merge into one outer box with the highest score, until nothing overlaps.
+  function mergeSameClass(list) {
+    list = list.slice();
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i], b = list[j];
+        if (!sameObject(a, b)) continue;
+        const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+        list[i] = { ...a, x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y,
+                    score: Math.max(a.score, b.score) };
+        list.splice(j, 1);
+        i = -1;                // the bigger box may now touch others: start again
+        break;
+      }
     }
-    return kept;
+    return list;
   }
   return { start, detect };
 }
 
 /* ---------- Running the engine: in a worker, or in the page ---------- */
 
-const BACKENDS = ['webgl', 'wasm', 'cpu'];
-let ai = null;                 // { detect(rgba, size, minScore), close() }
+const BACKENDS = ['webgpu', 'webgl', 'wasm', 'cpu'];
+let ai = null;                 // { detect(rgba, size, minScore, strongScore), close() }
 let aiState = 'loading';       // loading | ready | failed
 let retriedSame = false;
 
@@ -318,7 +437,7 @@ function workerEngine(backends, onProgress) {
       try {
         const result = m.backends
           ? await engine.start(m.backends, p => postMessage({ progress: p }))
-          : await engine.detect(m.rgba, m.size, m.minScore);
+          : await engine.detect(m.rgba, m.size, m.minScore, m.strongScore);
         postMessage({ result });
       } catch (e) { postMessage({ error: String(e && e.message || e), isNetwork: !!(e && e.isNetwork) }); }
     };`;
@@ -338,13 +457,13 @@ function workerEngine(backends, onProgress) {
   });
   const close = () => { worker.terminate(); URL.revokeObjectURL(url); settle('reject', new Error('Closed')); };
   return ask({ backends }).then(
-    backend => ({ backend, close, detect: (rgba, size, minScore) => ask({ rgba, size, minScore }, [rgba.buffer]) }),
+    info => ({ ...info, close, detect: (...a) => ask({ rgba: a[0], size: a[1], minScore: a[2], strongScore: a[3] }, [a[0].buffer]) }),
     e => { close(); throw e; });
 }
 
 async function pageEngine(backends, onProgress) {
   const engine = createEngine();
-  return { backend: await engine.start(backends, onProgress), close() {}, detect: engine.detect };
+  return { ...await engine.start(backends, onProgress), close() {}, detect: engine.detect };
 }
 
 async function startAI(backends = BACKENDS) {
@@ -361,7 +480,9 @@ async function startAI(backends = BACKENDS) {
     }
     if (!ai) ai = await pageEngine(backends, onProgress);
     aiState = 'ready';
-    console.info('AI backend: ' + ai.backend);
+    work.width = work.height = ai.size;
+    wctx.imageSmoothingQuality = 'high';     // resizing a canvas resets this
+    console.info('AI model: ' + ai.name + ' on ' + ai.backend);
     if (ai.backend === 'cpu') say('This browser can’t use fast graphics, so boxes will update slowly.', { ms: 6000 });
   } catch (e) {
     console.error(e);
@@ -383,31 +504,27 @@ function recoverAI(error) {
 
 /* ---------- Sending video frames to the AI ---------- */
 
-const SIZE = 300;              // the model's own input size
+const MIN_SCORE = 0.25;        // weaker sightings are ignored completely
 const work = document.createElement('canvas');
-work.width = work.height = SIZE;
 const wctx = work.getContext('2d', { willReadFrequently: true });
-wctx.imageSmoothingQuality = 'high';
 let busy = false, sourceId = 0, lastFrameTime = -1, lastSent = 0;
-let interval = 0.1, latency = 0.1, resultCount = 0;
+let interval = 0.1, latency = 0.1;
 
 async function detectFrame(now) {
   busy = true;
-  const engine = ai, id = sourceId, camX = cam.x, camY = cam.y;
+  const engine = ai, id = sourceId;
   let timer;
   try {
-    wctx.drawImage(video, 0, 0, SIZE, SIZE);
-    const rgba = wctx.getImageData(0, 0, SIZE, SIZE).data;
+    wctx.drawImage(video, 0, 0, engine.size, engine.size);
+    const rgba = wctx.getImageData(0, 0, engine.size, engine.size).data;
     const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Timed out')), 20000); });
-    const found = await Promise.race([engine.detect(rgba, SIZE, settings.confidence * 0.6), timeout]);
+    const found = await Promise.race([engine.detect(rgba, engine.size, Math.min(MIN_SCORE, settings.confidence), settings.confidence), timeout]);
     if (id !== sourceId || engine !== ai) return;
     const gap = lastSent ? (now - lastSent) / 1000 : 0.1;
     lastSent = now;
     interval += (Math.min(gap, 2) - interval) * 0.2;
     latency += (Math.min((performance.now() - now) / 1000, 2) - latency) * 0.2;
-    for (const d of found) { d.x -= camX; d.y -= camY; }
     updateTracks(found, gap);
-    resultCount++;
     if (!detecting) { detecting = true; showStatus(); }
   } catch (e) {
     if (engine === ai && aiState === 'ready') recoverAI(e);
@@ -417,82 +534,12 @@ async function detectFrame(now) {
   }
 }
 
-/* ---------- Camera movement: measured so boxes can move with the picture ----------
-   This never creates a box; only the AI does that. It slides a small grey copy of
-   an earlier frame over the current one to find where the two line up best. Boxes
-   are stored relative to the scene, so they stay attached to it between two AI
-   results, even on a slow phone. */
-
-const PW = 160, PH = 120;
-const panCanvas = document.createElement('canvas');
-panCanvas.width = PW; panCanvas.height = PH;
-const pctx = panCanvas.getContext('2d', { willReadFrequently: true });
-const cam = { x: 0, y: 0 };    // how far the scene has slid, as a share of the frame
-let reference = null;          // { fine, coarse, x, y, dx, dy }
-
-// Average difference between two grey images when b has slid by (dx, dy). Large
-// differences are capped, so people and cars moving about don't sway the result.
-function mismatch(a, b, w, h, dx, dy) {
-  const x0 = Math.max(0, -dx), x1 = Math.min(w, w - dx), y0 = Math.max(0, -dy), y1 = Math.min(h, h - dy);
-  let sum = 0;
-  for (let y = y0; y < y1; y++) {
-    for (let i = y * w + x0, end = y * w + x1, o = dy * w + dx; i < end; i++) {
-      const d = Math.abs(a[i] - b[i + o]);
-      sum += d < 30 ? d : 30;
-    }
-  }
-  return sum / ((x1 - x0) * (y1 - y0));
-}
-
-function followCamera() {
-  pctx.drawImage(video, 0, 0, PW, PH);
-  const px = pctx.getImageData(0, 0, PW, PH).data;
-  const fine = new Float32Array(PW * PH), cw = PW / 4, ch = PH / 4, coarse = new Float32Array(cw * ch);
-  let mean = 0;
-  for (let i = 0; i < fine.length; i++) mean += fine[i] = (px[i * 4] + 2 * px[i * 4 + 1] + px[i * 4 + 2]) / 4;
-  mean /= fine.length;
-  for (let i = 0; i < fine.length; i++) {
-    fine[i] -= mean;                         // ignore exposure changes
-    coarse[((i / PW) >> 2) * cw + ((i % PW) >> 2)] += fine[i] / 16;
-  }
-  if (reference) {
-    // Search widely at low resolution, around where the last search ended...
-    const gx = Math.round(reference.dx / 4), gy = Math.round(reference.dy / 4);
-    let best = Infinity, bx = 0, by = 0;
-    for (let y = gy - 4; y <= gy + 4; y++) for (let x = gx - 5; x <= gx + 5; x++) {
-      const m = mismatch(reference.coarse, coarse, cw, ch, x, y);
-      if (m < best) { best = m; bx = x; by = y; }
-    }
-    // ...then step downhill at full resolution.
-    const at = new Map();
-    const cost = (x, y) => {
-      const key = x * 1000 + y;
-      if (!at.has(key)) at.set(key, mismatch(reference.fine, fine, PW, PH, x, y));
-      return at.get(key);
-    };
-    let x = bx * 4, y = by * 4;
-    for (let step = 2, n = 0; step >= 1 && n < 12; n++) {
-      let nx = x, ny = y;
-      for (const [i, j] of [[-step, 0], [step, 0], [0, -step], [0, step]]) if (cost(x + i, y + j) < cost(nx, ny)) { nx = x + i; ny = y + j; }
-      if (nx === x && ny === y) step >>= 1;
-      x = nx; y = ny;
-    }
-    // Only trust a match that is close (not a scene cut or heavy blur).
-    if (cost(x, y) < 9) {
-      const between = (l, m, r) => (l - r) / (2 * Math.max(l + r - 2 * m, 1e-6));
-      reference.dx = x; reference.dy = y;
-      cam.x = reference.x + (x + between(cost(x - 1, y), cost(x, y), cost(x + 1, y))) / PW;
-      cam.y = reference.y + (y + between(cost(x, y - 1), cost(x, y), cost(x, y + 1))) / PH;
-      if (Math.abs(x) < 24 && Math.abs(y) < 18) return;
-    }
-  }
-  reference = { fine, coarse, x: cam.x, y: cam.y, dx: 0, dy: 0 };
-}
-
 /* ---------- Tracker: matches boxes between frames so they glide ---------- */
 
-const settings = { confidence: 0.5, humans: true, vehicles: true, animals: true };
-const SMOOTH = 0.1;            // seconds; time constant of the box easing
+const settings = { confidence: 0.35, humans: true, vehicles: true, animals: true };
+const ALPHA = 0.35;            // smoothing: share of the distance covered per 1/30 s
+const SMOOTH = -1 / (30 * Math.log(1 - ALPHA));   // the same, as a time constant in seconds
+const GRACE = 7;               // checks an object may be missed before its box goes
 let tracks = [];
 
 function matchCost(t, d) {
@@ -533,18 +580,38 @@ function updateTracks(found, dt) {
     // A weaker sighting may keep a known box in place, but never sets its label.
     if (d.score >= limit) {
       t.weak = 0; t.hits++;
-      t.votes[d.name] = (t.votes[d.name] || 0) * 0.9 + d.score;
+      for (const name in t.votes) t.votes[name] *= 0.7;
+      t.votes[d.name] = (t.votes[d.name] || 0) + d.score;
       if (t.votes[d.name] >= (t.votes[t.name] || 0)) t.name = d.name;
       t.score += (d.score - t.score) * 0.4;
     }
   }
+  // When the camera pans, everything slides together: start new boxes at that speed.
+  const middle = k => {
+    const v = tracks.filter(t => used.has(t) && t.hits > 2).map(t => t[k]).sort((a, b) => a - b);
+    return v.length > 1 ? v[v.length >> 1] : 0;
+  };
+  const panX = middle('vx'), panY = middle('vy');
   for (const d of found) {
     if (used.has(d) || d.score < limit) continue;
-    tracks.push({ ...d, vx: 0, vy: 0, gap: 0, weak: 0, hits: 1, alpha: 0, votes: { [d.name]: d.score },
-                  show: { x: d.x, y: d.y, w: d.w, h: d.h } });
+    const t = { ...d, vx: panX, vy: panY, gap: 0, weak: 0, missed: 0, hits: 1, alpha: 0, votes: { [d.name]: d.score },
+                show: { x: d.x, y: d.y, w: d.w, h: d.h } };
+    tracks.push(t);
+    used.add(t);
   }
-  const hold = Math.min(1.5, Math.max(0.4, interval * 2.5));
-  tracks = tracks.filter(t => t.gap < (t.hits > 1 ? hold : interval * 1.5) && t.weak < 1.2);
+  for (const t of tracks) t.missed = used.has(t) ? 0 : t.missed + 1;
+  const covered = (t, o) => {
+    const w = Math.min(t.x + t.w, o.x + o.w) - Math.max(t.x, o.x);
+    const h = Math.min(t.y + t.h, o.y + o.h) - Math.max(t.y, o.y);
+    return w > 0 && h > 0 && w * h > 0.45 * Math.min(t.w * t.h, o.w * o.h);
+  };
+  tracks = tracks.filter(t => {
+    if (!t.missed) return t.weak < 2;
+    if (t.hits < 2) return t.missed < 2;
+    // Not seen this time: keep it for a moment, unless a current box already covers it.
+    return (t.missed <= GRACE || t.gap < 0.4) && t.gap < 2 &&
+      !tracks.some(o => !o.missed && o.name === t.name && covered(t, o));
+  });
 }
 
 // One uncertain sighting is not enough for a box, unless the device is slow.
@@ -553,58 +620,51 @@ const isVisible = t => settings[t.group] && t.score >= settings.confidence &&
 
 /* ---------- Drawing (requestAnimationFrame only) ---------- */
 
-let viewW = 0, viewH = 0, dpr = 1;
-new ResizeObserver(() => {
-  viewW = stage.clientWidth; viewH = stage.clientHeight;
-  dpr = Math.min(window.devicePixelRatio || 1, 2);
-  overlay.width = Math.round(viewW * dpr);
-  overlay.height = Math.round(viewH * dpr);
-}).observe(stage);
-
 function draw(dt) {
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, viewW, viewH);
-  if (!source || !video.videoWidth) return 0;
-  const scale = Math.min(viewW / video.videoWidth, viewH / video.videoHeight);
-  const vw = video.videoWidth * scale, vh = video.videoHeight * scale;
-  const left = (viewW - vw) / 2, top = (viewH - vh) / 2;
+  // The canvas has exactly the video's pixels; CSS scales both in the same way,
+  // so a box can't end up beside its object.
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (overlay.width !== vw || overlay.height !== vh) { overlay.width = vw; overlay.height = vh; }
+  ctx.clearRect(0, 0, vw, vh);
+  if (!source || !vw) return 0;
+  // Video pixels per screen pixel: keeps lines and text the same size on every screen.
+  const u = 1 / Math.min(stage.clientWidth / vw, stage.clientHeight / vh);
   const k = 1 - Math.exp(-dt / SMOOTH);
-  // Aim ahead by the AI's delay, so boxes stay on objects that move by themselves.
+  // Aim ahead by the AI's delay, so boxes stay on objects while they or the camera move.
   const lead = Math.min(0.3, latency + interval / 2 + SMOOTH * 0.8);
-  ctx.font = '600 12px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+  ctx.font = '600 ' + 12 * u + 'px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
   ctx.textBaseline = 'middle';
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 2.5 * u;
 
   let shown = 0;
   for (const t of tracks) {
     if (!isVisible(t)) continue;
     const s = t.show;
     if (!video.paused) {
-      const ahead = t.hits > 2 ? lead : 0;
+      // While an object is missed, stop guessing ahead once the guess gets old.
+      const ahead = t.hits > 2 ? lead + Math.min(t.gap, 0.3) : 0;
       s.x += (t.x + t.vx * ahead - s.x) * k;
       s.y += (t.y + t.vy * ahead - s.y) * k;
       s.w += (t.w - s.w) * k;
       s.h += (t.h - s.h) * k;
-      const fading = t.gap > Math.max(0.25, interval * 1.5);
-      t.alpha += ((fading ? 0 : 1) - t.alpha) * (1 - Math.exp(-dt / 0.06));
+      t.alpha += (1 - t.alpha) * (1 - Math.exp(-dt / 0.06));
     }
-    const sx = s.x + cam.x, sy = s.y + cam.y;
-    const x0 = Math.max(0, sx) * vw + 1, y0 = Math.max(0, sy) * vh + 1;
-    const w = Math.min(1, sx + s.w) * vw - 1 - x0, h = Math.min(1, sy + s.h) * vh - 1 - y0;
+    const edge = 1.25 * u;
+    const x = Math.max(0, s.x) * vw + edge, y = Math.max(0, s.y) * vh + edge;
+    const w = Math.min(1, s.x + s.w) * vw - edge - x, h = Math.min(1, s.y + s.h) * vh - edge - y;
     if (w <= 0 || h <= 0) continue;
     shown++;
-    const x = left + x0, y = top + y0;
     ctx.globalAlpha = t.alpha;
     ctx.strokeStyle = '#00FF00';
     ctx.strokeRect(x, y, w, h);
 
-    const text = t.name + ' ' + Math.round(t.score * 100) + '%', tw = ctx.measureText(text).width + 10;
-    const lx = Math.max(left, Math.min(x - 1, left + vw - tw));
-    const ly = y - 19 >= top ? y - 19 : y + 1;
+    const text = t.name + ' ' + Math.round(t.score * 100) + '%', tw = ctx.measureText(text).width + 10 * u;
+    const lx = Math.max(0, Math.min(x - edge, vw - tw));
+    const ly = y - 20 * u >= 0 ? y - 20 * u : y + edge;
+    ctx.fillStyle = 'rgba(8, 10, 9, .85)';
+    ctx.fillRect(lx, ly, tw, 18 * u);
     ctx.fillStyle = '#00FF00';
-    ctx.fillRect(lx, ly, tw, 18);
-    ctx.fillStyle = '#000';
-    ctx.fillText(text, lx + 5, ly + 9.5);
+    ctx.fillText(text, lx + 5 * u, ly + 9.5 * u);
   }
   ctx.globalAlpha = 1;
   return shown;
@@ -616,31 +676,30 @@ function loop(now) {
   const active = source && !video.paused && video.readyState >= 2 && video.videoWidth;
   if (active && video.currentTime !== lastFrameTime) {
     lastFrameTime = video.currentTime;
-    followCamera();
     if (ai && aiState === 'ready' && !busy) detectFrame(performance.now());
   }
-  const shown = draw(Math.min(0.1, (now - lastDraw) / 1000));
+  shownCount = draw(Math.min(0.1, (now - lastDraw) / 1000));
   lastDraw = now;
   if (now - statsSince >= 500) {
-    const rate = resultCount * 1000 / (now - statsSince);
-    $('stats').hidden = !detecting;
-    $('stats').textContent = shown + (shown === 1 ? ' object' : ' objects') +
-      (active ? ', ' + (rate < 3 ? rate.toFixed(1) : Math.round(rate)) + ' checks/s' : '');
-    resultCount = 0; statsSince = now;
+    const rate = 1 / interval;
+    $('stats').hidden = !detecting || !active;
+    $('stats').textContent = active && ai ? ai.name + ', ' + (rate < 3 ? rate.toFixed(1) : Math.round(rate)) + ' checks/s' : '';
+    showStatus();
+    statsSince = now;
   }
 }
 requestAnimationFrame(loop);
 
 /* ---------- Status and messages ---------- */
 
-let loadProgress = 0, detecting = false;
+let loadProgress = 0, detecting = false, shownCount = 0;
 function showStatus() {
   let text, state = '';
   if (aiState === 'loading') text = 'Loading AI model...' + (loadProgress > 0 && loadProgress < 1 ? ' ' + Math.round(loadProgress * 100) + '%' : '');
   else if (aiState === 'failed') { text = 'AI model failed'; state = 'error'; }
   else if (!source) text = 'AI model ready';
   else if (source === 'file' && video.paused) text = 'Paused';
-  else if (detecting) { text = 'Detecting...'; state = 'live'; }
+  else if (detecting) { text = 'Detecting ' + shownCount + (shownCount === 1 ? ' object' : ' objects'); state = 'live'; }
   else text = source === 'camera' ? 'Camera ready' : 'Video ready';
   if ($('status').textContent !== text) $('status').textContent = text;
   $('status').dataset.state = state;
@@ -672,7 +731,7 @@ function refresh() {
   showStatus();
 }
 
-function forget() { sourceId++; tracks = []; lastSent = 0; lastFrameTime = -1; reference = null; cam.x = cam.y = 0; }
+function forget() { sourceId++; tracks = []; lastSent = 0; lastFrameTime = -1; }
 
 function stop() {
   forget();
