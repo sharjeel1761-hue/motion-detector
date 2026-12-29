@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Version 4: RF-DETR model (Hugging Face), COCO-SSD as fallback, one box per object -->
+<!-- Version 6: more accurate distances on every box. RF-DETR model (Hugging Face), COCO-SSD as fallback -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -97,6 +97,25 @@
     accent-color: var(--text); cursor: pointer; touch-action: pan-y;
   }
 
+  #setup {
+    position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
+    width: min(380px, calc(100% - 24px)); max-height: calc(100% - 24px); overflow: auto; padding: 16px;
+    background: rgba(12, 15, 14, .96); border: 1px solid var(--line); border-radius: 6px; font-size: 14px;
+  }
+  #setup h2 { margin: 0 0 6px; font-size: 16px; font-weight: 600; }
+  #setup p { margin: 0 0 12px; color: var(--muted); }
+  #setup label { display: grid; grid-template-columns: 1fr auto 1em; align-items: center; gap: 10px; margin-bottom: 10px; }
+  #setup input {
+    width: 84px; min-height: 40px; padding: 0 10px; border: 1px solid var(--line); border-radius: 4px;
+    background: var(--bg); color: var(--text); font: 16px var(--mono);
+  }
+  #setup div { display: flex; flex-wrap: wrap; gap: 8px; }
+  #countdown {
+    position: absolute; inset: 0; display: grid; place-content: center; text-align: center;
+    font-size: 18px; text-shadow: 0 0 8px #000, 0 0 2px #000; pointer-events: none;
+  }
+  #countdown b { font: 600 88px/1.1 var(--mono); }
+
   @media (max-width: 640px) {
     #panel { padding-top: 10px; gap: 6px; }
     #buttons, #groups { width: 100%; }
@@ -106,12 +125,14 @@
   }
   /* Phone held sideways: keep the controls to one thin row */
   @media (max-height: 460px) and (min-width: 641px) {
-    #panel { flex-wrap: nowrap; gap: 14px; padding-top: 4px; padding-bottom: calc(4px + env(safe-area-inset-bottom)); font-size: 13px; }
-    #buttons { flex-wrap: nowrap; gap: 6px; }
-    #buttons button { padding: 0 9px; }
-    #groups { gap: 12px; }
-    #groups label { gap: 5px; }
-    #confidenceRow { flex-basis: 0; min-width: 0; font-size: 11px; }
+    #panel { flex-wrap: nowrap; gap: 10px; padding-top: 4px; padding-bottom: calc(4px + env(safe-area-inset-bottom)); font-size: 12px; overflow-x: auto; }
+    #buttons { flex-wrap: nowrap; gap: 5px; }
+    #buttons button { padding: 0 7px; }
+    #groups { gap: 9px; }
+    #groups label { gap: 4px; }
+    #groups input { width: 16px; height: 16px; }
+    #confidenceRow { flex: 1 0 104px; font-size: 10px; white-space: nowrap; }
+    #setup { bottom: 8px; padding: 12px; }
   }
 </style>
 </head>
@@ -123,13 +144,21 @@
   <div id="empty">
     <h1>Start the camera or upload a video</h1>
     <p>People, vehicles and animals get a green box, even while the camera moves. Your video stays on this device.</p>
-    <p id="version">Version 4</p>
+    <p id="version">Version 6</p>
   </div>
   <div id="hud">
     <div id="status">Loading AI model...</div>
     <div id="stats" hidden></div>
   </div>
   <div id="message" role="alert" hidden><span id="messageText"></span><br><button id="retryBtn" type="button" hidden>Try again</button></div>
+  <form id="setup" hidden>
+    <h2>Set up distance</h2>
+    <p>Distances are estimates. To make them match this camera, ask one person to stand a measured distance away with their whole body in the picture. Their height is then used for everyone.</p>
+    <label>Measured distance <input id="known" type="number" inputmode="decimal" min="1" max="50" step="0.1" value="3" required> m</label>
+    <label>Person’s height <input id="tall" type="number" inputmode="decimal" min="0.8" max="2.3" step="0.01" value="1.65" required> m</label>
+    <div><button class="primary" type="submit">Start 10 s timer</button><button id="setupReset" type="button">Reset</button><button id="setupClose" type="button">Close</button></div>
+  </form>
+  <div id="countdown" hidden><b></b><span></span></div>
 </main>
 
 <section id="panel" aria-label="Controls">
@@ -138,6 +167,7 @@
     <button id="flipBtn" type="button" hidden>Front camera</button>
     <button id="uploadBtn" type="button">Upload video</button>
     <button id="playBtn" type="button" hidden>Pause</button>
+    <button id="setupBtn" type="button" hidden>Set distance</button>
     <input id="file" type="file" accept="video/mp4,video/webm,video/*" hidden>
   </div>
   <div id="groups" role="group" aria-label="What to detect">
@@ -534,6 +564,69 @@ async function detectFrame(now) {
   }
 }
 
+/* ---------- Distance ----------
+   An object of known size looks smaller the further away it is:
+     distance = real size x focal length / size in the picture
+   The real size is a typical one for each class, so this is an estimate: a child
+   seems further away than they are. The focal length is a typical one for phones and
+   webcams, corrected by the "Set distance" step (distanceScale). */
+
+const TYPICAL_FOCAL = 0.8;     // times the picture's longer side; about a 64 degree view
+const HEIGHTS = {              // metres
+  person: 1.65,                // replaced by the height typed in "Set distance"
+  bicycle: 1.05, car: 1.5, motorcycle: 1.2, airplane: 10, bus: 3.1, train: 3.8,
+  truck: 2.7, boat: 2, bird: 0.25, cat: 0.3, dog: 0.5, horse: 1.6, sheep: 0.8, cow: 1.4,
+  elephant: 2.8, bear: 1.1, zebra: 1.4, giraffe: 4.5
+};
+// The AI's boxes are not exactly as tall as the object. These corrections were measured
+// on 333 street photos with known distances (KITTI): size in the picture =
+// box height + a small share of the picture's height, then times 1.08 overall
+// (1.16 for cars).
+const EXTRA_HEIGHT = { person: 0.018, car: 0.009 };
+const BOX_MARGIN = { car: 1.16 };
+const SHOULDERS = 0.57;        // width of a person, for when their whole height isn't visible
+const AVERAGE_PERSON = HEIGHTS.person;
+let distanceScale = 1;
+
+// Returns { metres, whole, most }. whole: the full object was seen. most: part of it is
+// outside the picture, so it is at most this far away.
+function measure(d, vw, vh) {
+  const focal = TYPICAL_FOCAL * Math.max(vw, vh);
+  const reach = focal * (BOX_MARGIN[d.name] || 1.08);
+  const cut = d.y < 0.012 || d.y + d.h > 0.988;
+  const byHeight = HEIGHTS[d.name] * reach / ((d.h + (EXTRA_HEIGHT[d.name] || 0)) * vh);
+  if (d.name !== 'person' && cut) return { metres: byHeight, whole: false, most: true };
+  // Size gives the distance straight ahead. Towards the picture's edges the line from
+  // the camera to the object is slanted, and so longer.
+  const across = (d.x + d.w / 2 - 0.5) * vw / (focal * distanceScale);
+  const down = (d.y + d.h / 2 - 0.5) * vh / (focal * distanceScale);
+  const slant = Math.hypot(1, across, down);
+  if (d.name !== 'person') return { metres: byHeight * slant, whole: true, most: false };
+  // Someone standing or walking is much taller than wide. If not, they are sitting, or
+  // their legs are hidden, and the width tells more.
+  const byWidth = Math.min(byHeight, SHOULDERS * reach / (d.w * vw));
+  const shape = d.h * vh / (d.w * vw);
+  const upright = cut ? 0 : Math.max(0, Math.min(1, (shape - 1.2) / 0.4));
+  return { metres: (byWidth + (byHeight - byWidth) * upright) * slant, whole: upright === 1, most: false };
+}
+
+// Averages the readings of each object. While it stands still, over about two seconds,
+// so the number stays steady; as soon as it really moves, over a fraction of a second.
+function steady(t, metres, dt) {
+  const now = Math.log(metres);
+  t.quick += (now - t.quick) * (1 - Math.exp(-dt / 0.18));
+  t.slow += (now - t.slow) * (1 - Math.exp(-dt / Math.min(2, 0.3 + t.seconds)));
+  t.seconds += dt;
+  const moved = Math.max(0, Math.min(1, (Math.abs(t.quick - t.slow) - 0.05) / 0.03));
+  t.slow += (t.quick - t.slow) * moved;
+  t.metres = Math.exp(t.slow);
+}
+
+function formatDistance(t) {
+  const m = t.metres * distanceScale;
+  return (t.most ? '<' : '~') + (m < 10 ? m.toFixed(1) : Math.round(m)) + ' m';
+}
+
 /* ---------- Tracker: matches boxes between frames so they glide ---------- */
 
 const settings = { confidence: 0.35, humans: true, vehicles: true, animals: true };
@@ -576,6 +669,9 @@ function updateTracks(found, dt) {
     const k = 1 - Math.exp(-t.gap / 0.25);
     t.vx += ((d.x + d.w / 2 - t.x - t.w / 2) / t.gap - t.vx) * k;
     t.vy += ((d.y + d.h / 2 - t.y - t.h / 2) / t.gap - t.vy) * k;
+    const seen = measure({ ...d, name: t.name }, video.videoWidth, video.videoHeight);
+    steady(t, seen.metres, t.gap);
+    t.whole = seen.whole; t.most = seen.most;
     t.x = d.x; t.y = d.y; t.w = d.w; t.h = d.h; t.gap = 0;
     // A weaker sighting may keep a known box in place, but never sets its label.
     if (d.score >= limit) {
@@ -594,7 +690,8 @@ function updateTracks(found, dt) {
   const panX = middle('vx'), panY = middle('vy');
   for (const d of found) {
     if (used.has(d) || d.score < limit) continue;
-    const t = { ...d, vx: panX, vy: panY, gap: 0, weak: 0, missed: 0, hits: 1, alpha: 0, votes: { [d.name]: d.score },
+    const seen = measure(d, video.videoWidth, video.videoHeight), log = Math.log(seen.metres);
+    const t = { ...d, ...seen, quick: log, slow: log, seconds: 0, vx: panX, vy: panY, gap: 0, weak: 0, missed: 0, hits: 1, alpha: 0, votes: { [d.name]: d.score },
                 show: { x: d.x, y: d.y, w: d.w, h: d.h } };
     tracks.push(t);
     used.add(t);
@@ -658,7 +755,7 @@ function draw(dt) {
     ctx.strokeStyle = '#00FF00';
     ctx.strokeRect(x, y, w, h);
 
-    const text = t.name + ' ' + Math.round(t.score * 100) + '%', tw = ctx.measureText(text).width + 10 * u;
+    const text = t.name + ' ' + Math.round(t.score * 100) + '%  ' + formatDistance(t), tw = ctx.measureText(text).width + 10 * u;
     const lx = Math.max(0, Math.min(x - edge, vw - tw));
     const ly = y - 20 * u >= 0 ? y - 20 * u : y + edge;
     ctx.fillStyle = 'rgba(8, 10, 9, .85)';
@@ -725,13 +822,14 @@ function refresh() {
   $('cameraBtn').classList.toggle('primary', !source);
   $('flipBtn').textContent = !isTouch ? 'Next camera' : facing === 'environment' ? 'Front camera' : 'Rear camera';
   $('playBtn').hidden = source !== 'file';
+  $('setupBtn').hidden = !source;
   $('playBtn').textContent = video.paused ? 'Play' : 'Pause';
   $('empty').hidden = !!source;
   video.style.visibility = source ? '' : 'hidden';
   showStatus();
 }
 
-function forget() { sourceId++; tracks = []; lastSent = 0; lastFrameTime = -1; }
+function forget() { cancelSetup(); sourceId++; tracks = []; lastSent = 0; lastFrameTime = -1; }
 
 function stop() {
   forget();
@@ -784,6 +882,7 @@ async function startCamera() {
     if (mine !== sourceId) { s.getTracks().forEach(t => t.stop()); return; }
     stream = s;
     source = 'camera';
+    loadScale(s.getVideoTracks()[0].label || facing);
     s.getVideoTracks()[0].addEventListener('ended', () => {
       if (stream === s) { stop(); say('The camera was disconnected.'); }
     });
@@ -813,6 +912,83 @@ async function flipCamera() {
   startCamera();
 }
 
+/* ---------- Distance setup ---------- */
+
+let scaleKey = '', setupTimer = 0;
+
+function loadScale(camera) {
+  scaleKey = camera && 'distance:' + camera;
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(scaleKey)); } catch (e) { /* storage is off */ }
+  if (typeof saved === 'number') saved = { scale: saved };       // saved by version 5
+  distanceScale = saved && saved.scale || 1;
+  HEIGHTS.person = saved && saved.tall || AVERAGE_PERSON;
+}
+function saveScale(scale, tall) {
+  distanceScale = scale;
+  HEIGHTS.person = tall;
+  tracks = [];                 // start every reading afresh
+  if (!scaleKey) return;
+  try { localStorage.setItem(scaleKey, JSON.stringify({ scale, tall })); } catch (e) { /* storage is off */ }
+}
+
+function cancelSetup() {
+  clearInterval(setupTimer);
+  $('setup').hidden = $('countdown').hidden = true;
+}
+
+function runSetup(known, tall) {
+  cancelSetup();
+  say('');
+  let left = 10;
+  const samples = [];
+  const show = () => {
+    $('countdown').firstElementChild.textContent = left;
+    $('countdown').lastElementChild.textContent = 'Stand ' + known + ' m from the camera, whole body in the picture';
+  };
+  show();
+  $('countdown').hidden = false;
+  const began = performance.now();
+  setupTimer = setInterval(() => {
+    const seconds = 10 - Math.floor((performance.now() - began) / 1000);
+    if (seconds !== left) { left = Math.max(0, seconds); show(); }
+    // Measure during the last three seconds: the biggest person whose whole body is seen.
+    if (left <= 3) {
+      const people = tracks.filter(t => t.name === 'person' && t.whole && !t.missed && t.hits > 2);
+      people.sort((a, b) => b.h - a.h);
+      if (people.length) {
+        const t = people[0], focal = TYPICAL_FOCAL * Math.max(video.videoWidth, video.videoHeight);
+        const off = Math.hypot((t.x + t.w / 2 - 0.5) * video.videoWidth, (t.y + t.h / 2 - 0.5) * video.videoHeight) / focal;
+        samples.push({ off, ahead: t.metres / Math.hypot(1, off / distanceScale) * tall / HEIGHTS.person });
+      }
+    }
+    if (left > 0) return;
+    cancelSetup();
+    if (samples.length < 5) {
+      say('No whole person was seen. Check that head and feet are both in the picture, then try again.', { ms: 7000 });
+      return;
+    }
+    samples.sort((a, b) => a.ahead - b.ahead);
+    const { ahead, off } = samples[samples.length >> 1];
+    // Solves known = scale x ahead x slant, where the slant also depends on the scale.
+    saveScale(Math.sqrt(Math.max(0.01, (known / ahead) ** 2 - off ** 2)), tall);
+    say('Distance is set for this ' + (source === 'camera' ? 'camera.' : 'video.'), { ms: 4000 });
+  }, 100);
+}
+
+$('setupBtn').addEventListener('click', () => {
+  if (!$('countdown').hidden) { cancelSetup(); return; }
+  say('');
+  $('setup').hidden = !$('setup').hidden;
+});
+$('setupClose').addEventListener('click', cancelSetup);
+$('setupReset').addEventListener('click', () => {
+  saveScale(1, AVERAGE_PERSON);
+  cancelSetup();
+  say('Distance setup was cleared.', { ms: 3000 });
+});
+$('setup').addEventListener('submit', e => { e.preventDefault(); runSetup(+$('known').value, +$('tall').value); });
+
 function play() {
   video.play().catch(e => { if (e.name === 'NotAllowedError') say('Press Play to start the video.', { ms: 4000 }); });
 }
@@ -826,6 +1002,7 @@ $('file').addEventListener('change', e => {
   if (!file) return;
   stop();
   source = 'file';
+  loadScale('');                       // a video can come from any camera
   fileUrl = URL.createObjectURL(file);
   video.src = fileUrl;
   refresh();
