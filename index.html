@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<!-- Version 6: more accurate distances on every box. RF-DETR model (Hugging Face), COCO-SSD as fallback -->
+<!-- Version 7: reads room numbers in corridors. RF-DETR and PP-OCRv6 models (Hugging Face), COCO-SSD as fallback -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b0d0c">
-<meta name="description" content="Finds people, vehicles and animals in live camera or video, right in your browser. Video never leaves your device.">
+<meta name="description" content="Finds people, vehicles, animals and room numbers in live camera or video, right in your browser. Video never leaves your device.">
 <title>People, Vehicle and Animal Detector</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0d0c'/%3E%3Crect x='7' y='9' width='18' height='14' fill='none' stroke='%2300ff00' stroke-width='3'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
@@ -120,17 +120,19 @@
     #panel { padding-top: 10px; gap: 6px; }
     #buttons, #groups { width: 100%; }
     #buttons button { flex: 1 1 auto; padding: 0 10px; }
-    #groups { justify-content: space-between; }
+    #groups { flex-wrap: wrap; justify-content: space-between; gap: 0 4px; font-size: 14px; }
+    #groups label { gap: 6px; }
     #confidenceRow { flex-basis: 100%; max-width: none; }
   }
   /* Phone held sideways: keep the controls to one thin row */
   @media (max-height: 460px) and (min-width: 641px) {
     #panel { flex-wrap: nowrap; gap: 10px; padding-top: 4px; padding-bottom: calc(4px + env(safe-area-inset-bottom)); font-size: 12px; overflow-x: auto; }
     #buttons { flex-wrap: nowrap; gap: 5px; }
-    #buttons button { padding: 0 7px; }
-    #groups { gap: 9px; }
-    #groups label { gap: 4px; }
-    #groups input { width: 16px; height: 16px; }
+    #buttons button { padding: 0 5px; }
+    #buttons, #groups { font-size: 11px; }
+    #groups { gap: 7px; }
+    #groups label { gap: 3px; }
+    #groups input { width: 15px; height: 15px; }
     #confidenceRow { flex: 1 0 104px; font-size: 10px; white-space: nowrap; }
     #setup { bottom: 8px; padding: 12px; }
   }
@@ -143,8 +145,8 @@
   <canvas id="overlay" aria-hidden="true"></canvas>
   <div id="empty">
     <h1>Start the camera or upload a video</h1>
-    <p>People, vehicles and animals get a green box, even while the camera moves. Your video stays on this device.</p>
-    <p id="version">Version 6</p>
+    <p>People, vehicles, animals and room numbers get a green box, even while the camera moves. Your video stays on this device.</p>
+    <p id="version">Version 7</p>
   </div>
   <div id="hud">
     <div id="status">Loading AI model...</div>
@@ -174,6 +176,7 @@
     <label><input type="checkbox" id="showHumans" checked>Humans</label>
     <label><input type="checkbox" id="showVehicles" checked>Vehicles</label>
     <label><input type="checkbox" id="showAnimals" checked>Animals</label>
+    <label><input type="checkbox" id="showRooms" checked>Rooms</label>
   </div>
   <label id="confidenceRow" for="confidence">Confidence threshold <output id="confidenceOut">0.35</output>
     <input id="confidence" type="range" min="0.15" max="0.85" step="0.01" value="0.35"></label>
@@ -715,7 +718,508 @@ function updateTracks(found, dt) {
 const isVisible = t => settings[t.group] && t.score >= settings.confidence &&
   (t.hits > 1 || interval > 0.3 || t.score > settings.confidence + 0.25);
 
+/* ================================================================
+   Reading room numbers.
+
+   Two small networks from PP-OCRv6 (PaddlePaddle, Apache-2.0) run one after the other:
+   the first marks where there is writing, the second reads each piece of writing from
+   the full-size picture. It runs in its own worker, so it never slows the boxes down.
+
+   This function is also sent to the worker as text, so it must not use
+   anything defined outside itself.
+   ================================================================ */
+function createReader() {
+  const CDNS = ['https://cdn.jsdelivr.net/npm/', 'https://unpkg.com/'];
+  const ORT = 'onnxruntime-web@1.31.1/dist/';
+  const HUB = 'https://huggingface.co/PaddlePaddle/PP-OCRv6_small_';
+  const FIND = [HUB + 'det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx', 9880512];
+  const READ = [HUB + 'rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx', 21159378];
+  const LETTERS = [HUB + 'rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.yml', 150579];
+  let long = 960;                        // longer side of the picture given to the finder
+  const INK = 0.2, SURE = 0.45, GROW = 1.4;   // PP-OCRv6's own settings
+  const MOST = 16;                       // pieces of writing read per picture
+  let finder = null, reader = null, letters = null, allowed = null;
+
+  async function fromCdn(path) {
+    let error;
+    for (const cdn of CDNS) {
+      try {
+        if (typeof document === 'undefined') importScripts(cdn + path);
+        else await new Promise((resolve, reject) => {
+          const s = document.createElement('script');
+          s.src = cdn + path; s.crossOrigin = 'anonymous';
+          s.onload = resolve;
+          s.onerror = () => { s.remove(); reject(new Error('Could not load ' + path)); };
+          document.head.appendChild(s);
+        });
+        return cdn;
+      } catch (e) { error = e; }
+    }
+    throw error;
+  }
+
+  async function download([url, bytes], onBytes) {
+    let cache = null;
+    try { cache = await caches.open('room-reader'); } catch (e) { /* private mode */ }
+    const saved = cache && await cache.match(url).catch(() => null);
+    if (saved) { onBytes(bytes); return new Uint8Array(await saved.arrayBuffer()); }
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Download failed: ' + response.status);
+    const data = new Uint8Array(bytes), stream = response.body.getReader();
+    let at = 0;
+    for (let part; !(part = await stream.read()).done; at += part.value.length) {
+      data.set(part.value, at);
+      onBytes(part.value.length);
+    }
+    if (at !== bytes) throw new Error('Download was cut short');
+    if (cache) await cache.put(url, new Response(data)).catch(() => {});
+    return data;
+  }
+
+  // The reader knows 18,000 characters. Only plain letters, digits and signs are used.
+  function readLetters(yml) {
+    const list = [''];
+    let on = false;
+    for (const line of yml.split('\n')) {
+      if (line.trim() === 'character_dict:') { on = true; continue; }
+      if (!on) continue;
+      const m = /^\s*- (.*)$/.exec(line);
+      if (!m) break;
+      let c = m[1];
+      if (/^'.*'$/.test(c) && c.length > 1) c = c.slice(1, -1).replace(/''/g, "'");
+      else if (/^".*"$/.test(c) && c.length > 1) c = JSON.parse(c);
+      list.push(c);
+    }
+    list.push(' ');
+    letters = list;
+    allowed = [];
+    list.forEach((c, i) => { if (!i || /^[ -~]$/.test(c)) allowed.push(i); });
+  }
+
+  async function start(wanted, onProgress) {
+    let cdn;
+    try { cdn = self.ort ? '' : await fromCdn(ORT + 'ort.webgpu.min.js'); }
+    catch (e) { e.isNetwork = true; throw e; }
+    if (cdn) ort.env.wasm.wasmPaths = cdn + ORT;
+    ort.env.wasm.numThreads = 1;
+    ort.env.logLevel = 'error';
+    let got = 0, files;
+    const onBytes = n => { got += n; onProgress(Math.min(0.99, got / (FIND[1] + READ[1] + LETTERS[1]))); };
+    try { files = await Promise.all([FIND, READ, LETTERS].map(f => download(f, onBytes))); }
+    catch (e) { e.isNetwork = true; throw e; }
+    readLetters(new TextDecoder().decode(files[2]));
+    const adapter = self.navigator && navigator.gpu && await navigator.gpu.requestAdapter().catch(() => null);
+    const kinds = adapter && !(adapter.info && adapter.info.isFallbackAdapter) ? wanted : ['wasm'];
+    let error;
+    for (const kind of kinds) {
+      try {
+        long = kind === 'webgpu' ? 1280 : 960;
+        finder = await ort.InferenceSession.create(files[0], { executionProviders: [kind] });
+        reader = await ort.InferenceSession.create(files[1], { executionProviders: [kind] });
+        const w = 640, h = 384, blank = new Uint8ClampedArray(w * h * 4).fill(128);
+        await read(blank, w, h);
+        const began = performance.now();
+        await read(blank, w, h);
+        if (kind === 'webgpu' && wanted.includes('wasm') && performance.now() - began > 1200) continue;
+        return { backend: kind };
+      } catch (e) { error = e; }
+    }
+    throw error;
+  }
+
+  // Shrinks smoothly (every pixel counts), so thin strokes don't vanish.
+  function shrink(rgba, w, h, dw, dh) {
+    const steps = (from, to) => {
+      const k = from / to, r = Math.max(1, k), out = [];
+      for (let i = 0; i < to; i++) {
+        const c = (i + 0.5) * k - 0.5, a = Math.max(0, Math.ceil(c - r)), b = Math.min(from - 1, Math.floor(c + r));
+        const f = [];
+        let sum = 0;
+        for (let j = a; j <= b; j++) { const v = Math.max(0, 1 - Math.abs(j - c) / r); f.push(v); sum += v; }
+        out.push([a, f.map(v => v / sum)]);
+      }
+      return out;
+    };
+    const X = steps(w, dw), Y = steps(h, dh), mid = new Float32Array(dw * h * 3), out = new Float32Array(dw * dh * 3);
+    for (let y = 0; y < h; y++) for (let x = 0; x < dw; x++) {
+      const [a, f] = X[x], o = (y * dw + x) * 3;
+      for (let j = 0; j < f.length; j++) {
+        const p = (y * w + a + j) * 4, v = f[j];
+        mid[o] += rgba[p] * v; mid[o + 1] += rgba[p + 1] * v; mid[o + 2] += rgba[p + 2] * v;
+      }
+    }
+    for (let y = 0; y < dh; y++) {
+      const [a, f] = Y[y];
+      for (let j = 0; j < f.length; j++) {
+        const v = f[j], from = (a + j) * dw * 3, to = y * dw * 3;
+        for (let i = 0; i < dw * 3; i++) out[to + i] += mid[from + i] * v;
+      }
+    }
+    return out;
+  }
+
+  // Turns the finder's map into shapes, one round each piece of writing. Two are tried: a
+  // turned rectangle for a tilted sign, and one with upright sides and sloping top and
+  // bottom, which is how a sign on a side wall looks from the middle of a corridor.
+  function rectangles(map, w, h) {
+    const seen = new Uint8Array(w * h), out = [], stack = [];
+    for (let s = 0; s < w * h; s++) {
+      if (seen[s] || map[s] <= INK) continue;
+      let n = 0, sum = 0;
+      const rows = new Map();
+      seen[s] = 1; stack.push(s);
+      while (stack.length) {
+        const p = stack.pop(), x = p % w, y = (p - x) / w, row = rows.get(y);
+        n++; sum += map[p];
+        if (!row) rows.set(y, [x, x]); else { if (x < row[0]) row[0] = x; if (x > row[1]) row[1] = x; }
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const X = x + dx, Y = y + dy, q = Y * w + X;
+          if (X >= 0 && Y >= 0 && X < w && Y < h && !seen[q] && map[q] > INK) { seen[q] = 1; stack.push(q); }
+        }
+      }
+      if (n < 12 || sum / n < SURE) continue;
+      const fit = (most, upright) => {
+        let best = null;
+        for (let deg = -most; deg <= most; deg += 3) {
+          const c = Math.cos(deg * Math.PI / 180), q = Math.sin(deg * Math.PI / 180), slope = q / c;
+          let a = 1e9, b = -1e9, d = 1e9, e = -1e9;
+          for (const [y, ends] of rows) for (const x of ends) {
+            const u = upright ? x + 0.5 : (x + 0.5) * c + (y + 0.5) * q;
+            const v = upright ? y + 0.5 - (x + 0.5) * slope : -(x + 0.5) * q + (y + 0.5) * c;
+            if (u < a) a = u; if (u > b) b = u; if (v < d) d = v; if (v > e) e = v;
+          }
+          const w = b - a + 1, h = e - d + 1, area = w * h * (1 + Math.abs(deg) * 0.002);
+          if (best && area >= best.area) continue;
+          const u = (a + b) / 2, v = (d + e) / 2;
+          best = upright ? { area, deg, x: u, y: v + u * slope, along: [w, w * slope], down: [0, h] }
+            : { area, deg, x: u * c - v * q, y: u * q + v * c, along: [w * c, w * q], down: [-h * q, h * c] };
+        }
+        const w = Math.hypot(...best.along), h = Math.hypot(...best.down);
+        // The finder marks only the middle of the letters: grow the shape round them.
+        const grow = best.area * GROW / (w + h), i = 1 + grow / w, j = 1 + grow / h;
+        return { x: best.x, y: best.y, w: w * i, h: h * j, deg: best.deg, area: best.area,
+                 along: best.along.map(v => v * i), down: best.down.map(v => v * j) };
+      };
+      const turned = fit(45, false), sloping = fit(66, true);
+      const shapes = Math.abs(sloping.deg) < 8 && Math.abs(turned.deg) < 8 ? [turned]
+        : sloping.area < turned.area ? [sloping, turned] : [turned, sloping];
+      out.push({ shapes, w: shapes[0].w, h: shapes[0].h, found: sum / n });
+    }
+    return out;
+  }
+
+  // rgba: the full-size picture. Returns every piece of writing, corners in 0-1 coordinates.
+  async function read(rgba, w, h) {
+    const k = Math.min(1, long / Math.max(w, h));
+    const dw = Math.max(32, Math.round(w * k / 32) * 32), dh = Math.max(32, Math.round(h * k / 32) * 32);
+    const small = shrink(rgba, w, h, dw, dh), n = dw * dh, input = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {        // blue, green, red
+      input[i] = (small[i * 3 + 2] / 255 - 0.485) / 0.229;
+      input[n + i] = (small[i * 3 + 1] / 255 - 0.456) / 0.224;
+      input[2 * n + i] = (small[i * 3] / 255 - 0.406) / 0.225;
+    }
+    const result = await finder.run({ [finder.inputNames[0]]: new ort.Tensor('float32', input, [1, 3, dh, dw]) });
+    const map = result[finder.outputNames[0]];
+    const spots = rectangles(await map.getData(), dw, dh)
+      .filter(s => s.w > s.h * 0.4 && s.w < s.h * 14 && s.h > 5)
+      .sort((a, b) => b.found - a.found).slice(0, MOST);
+    const out = [];
+    for (const s of spots) {
+      const fx = w / dw, fy = h / dh;
+      let best = null;
+      for (const { x, y, along, down } of s.shapes) {
+        const at = (a, b) => [(x + a * along[0] + b * down[0]) * fx, (y + a * along[1] + b * down[1]) * fy];
+        const corners = [at(-0.5, -0.5), at(0.5, -0.5), at(0.5, 0.5), at(-0.5, 0.5)];
+        const wide = Math.hypot(along[0] * fx, along[1] * fy), high = Math.hypot(down[0] * fx, down[1] * fy);
+        const one = { ...await readOne(rgba, w, h, corners, wide / high), found: s.found, high: high / Math.max(w, h),
+                      corners: corners.map(([x, y]) => [x / w, y / h]) };
+        if (!best || one.score > best.score) best = one;
+        if (best.score > 0.97) break;
+      }
+      out.push(best);
+    }
+    return out;
+  }
+
+  async function readOne(rgba, w, h, [a, b, , d], shape) {
+    const H = 48, W = Math.min(640, Math.max(48, Math.ceil(shape * H))), full = Math.max(320, Math.ceil(W / 160) * 160), n = full * H;
+    const input = new Float32Array(n * 3);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const s = (x + 0.5) / W, t = (y + 0.5) / H;
+      const px = Math.max(0, Math.min(w - 1.001, a[0] + (b[0] - a[0]) * s + (d[0] - a[0]) * t - 0.5));
+      const py = Math.max(0, Math.min(h - 1.001, a[1] + (b[1] - a[1]) * s + (d[1] - a[1]) * t - 0.5));
+      const x0 = px | 0, y0 = py | 0, u = px - x0, v = py - y0, p = (y0 * w + x0) * 4, q = p + w * 4;
+      for (let c = 0; c < 3; c++) {
+        const value = (rgba[p + c] * (1 - u) + rgba[p + 4 + c] * u) * (1 - v) + (rgba[q + c] * (1 - u) + rgba[q + 4 + c] * u) * v;
+        input[(2 - c) * n + y * full + x] = value / 127.5 - 1;
+      }
+    }
+    const result = await reader.run({ [reader.inputNames[0]]: new ort.Tensor('float32', input, [1, 3, H, full]) });
+    const out = result[reader.outputNames[0]], data = await out.getData(), [, steps, size] = out.dims;
+    let text = '', sum = 0, last = 0, least = 1;
+    for (let i = 0; i < steps; i++) {
+      let best = 0, p = -1;
+      for (const j of allowed) if (data[i * size + j] > p) { p = data[i * size + j]; best = j; }
+      if (best && best !== last) { text += letters[best]; sum += p; least = Math.min(least, p); }
+      last = best;
+    }
+    return { text: text.trim(), score: text ? sum / text.length : 0, least };
+  }
+
+  return { start, read };
+}
+
+/* ---------- Which writing is a room number? ---------- */
+
+const ROOM_WORDS = 'CLASS ?ROOM|CLASS|ROOM|ROON|RM|GRADE|SECTION|LECTURE HALL|LECTURE|HALL|LAB|CR|LH|LT|NO';
+const ROMAN = '(?:XI{0,2}|IX|IV|VI{0,3}|V|I{1,3})';
+
+// Returns the tidy number ("Room 101" -> "101"), or null if the writing is something else.
+function roomNumber(text) {
+  let s = text.toUpperCase().replace(/[_~|]/g, ' ').replace(/[–—]/g, '-').replace(/\s+/g, ' ').trim();
+  if (/[%$€£₹@&+=]/.test(s)) return null;           // prices, percentages, addresses
+  s = s.replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/g, '');
+  s = s.replace(/^((?:CLASS ?)?ROOM|CLASS|RM)(NO|NUMBER)(?![A-Z])/, '$1 $2');
+  let named = false;
+  const word = new RegExp('^(?:' + ROOM_WORDS + ')(?![A-Z])[ .:#-]*(?:(?:NO|NUMBER)(?![A-Z])[ .:#-]*)?').exec(s);
+  if (word && word[0].length < s.length) { named = true; s = s.slice(word[0].length); }
+  // A round O or a thin I or L between digits is a zero or a one.
+  for (let i = 0; i < 3; i++) s = s.replace(/(\d)[OQ](?=[OQ]?(?![A-Z]))/g, '$10').replace(/(^|[^A-Z])O(?=\d)/g, '$10').replace(/(\d)[IL](?=\d)/g, '$11');
+  s = s.replace(/ ?([-./]) ?/g, '$1');
+  if (/^\d{1,4}$/.test(s)) return { text: s, weak: s.length === 1 && !named };
+  if (/^\d{1,4}[ -]?[A-Z]$/.test(s)) return { text: s, weak: false };                 // 10-B, 204A
+  if (/^[A-Z]{1,3}[ .-]?\d{1,4}(?:[ .-]?[A-Z])?$/.test(s)) return { text: s, weak: false };   // B-204, CR 12
+  if (/^[A-Z]{1,3}[ .-]?\d{1,2}[.-][A-Z]?\d{1,4}[A-Z]?$/.test(s)) return { text: s, weak: false };   // MC 1.K098
+  if (/^\d{1,2}[.-][A-Z]?\d{2,3}[A-Z]?$/.test(s)) return { text: s, weak: false };     // 2.14, 1-203
+  if (new RegExp('^' + ROMAN + (named ? '(?:[ .-]?[A-H])?$' : '[ -][A-H]$')).test(s)) return { text: s, weak: false };   // IX-A
+  return null;
+}
+
+/* ---------- Following the signs from one reading to the next ----------
+   One reading of a small or blurred sign can be wrong, so every reading is a vote, and
+   a number is only shown once two readings agree and it holds most of the votes. */
+
+let sign = null;               // the running reader: { read(rgba, w, h), close(), backend }
+let signState = 'off';         // off | loading | ready | failed
+let signProgress = 0, signBusy = false, signTurn = 0, signFails = 0, signLatency = 0.4, signEvery = 0.5, signLast = 0;
+let rooms = [];
+const signCanvas = document.createElement('canvas');
+const sctx = signCanvas.getContext('2d', { willReadFrequently: true });
+
+function workerReader(kinds, onProgress) {
+  const code = `const reader = (${createReader})();
+    onmessage = async ({ data: m }) => {
+      try {
+        postMessage({ result: m.kinds ? await reader.start(m.kinds, p => postMessage({ progress: p })) : await reader.read(m.rgba, m.w, m.h) });
+      } catch (e) { postMessage({ error: String(e && e.message || e), isNetwork: !!(e && e.isNetwork) }); }
+    };`;
+  const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+  const worker = new Worker(url);
+  let waiting = null;
+  const settle = (how, value) => { const w = waiting; waiting = null; if (w) w[how](value); };
+  worker.onmessage = ({ data: m }) => {
+    if ('progress' in m) onProgress(m.progress);
+    else if ('error' in m) settle('reject', Object.assign(new Error(m.error), { isNetwork: m.isNetwork }));
+    else settle('resolve', m.result);
+  };
+  worker.onerror = e => { e.preventDefault(); settle('reject', new Error(e.message || 'Worker failed')); };
+  const ask = (m, transfer) => new Promise((resolve, reject) => {
+    waiting = { resolve, reject };
+    worker.postMessage(m, transfer || []);
+  });
+  const close = () => { worker.terminate(); URL.revokeObjectURL(url); settle('reject', new Error('Closed')); };
+  return ask({ kinds }).then(
+    info => ({ ...info, close, pause: 0, read: (rgba, w, h) => ask({ rgba, w, h }, [rgba.buffer]) }),
+    e => { close(); throw e; });
+}
+
+async function startReader(kinds = ['webgpu', 'wasm']) {
+  if (signState === 'loading') return;
+  signState = 'loading';
+  signProgress = 0;
+  if (sign) sign.close();
+  sign = null;
+  const onProgress = p => { signProgress = p; };
+  try {
+    if (window.Worker) {
+      try { sign = await workerReader(kinds, onProgress); }
+      catch (e) { if (e.isNetwork) throw e; console.warn('Worker unavailable for the room reader.', e); }
+    }
+    if (!sign) {                       // in the page it would hold up the picture, so read less often
+      const reader = createReader();
+      sign = { ...await reader.start(kinds, onProgress), pause: 2, read: reader.read, close() {} };
+    }
+    signState = 'ready';
+    console.info('Room reader: PP-OCRv6 on ' + sign.backend);
+  } catch (e) {
+    console.error(e);
+    signState = 'failed';
+    if (settings.rooms) say(e.isNetwork
+      ? 'The room-number reader could not be downloaded. Everything else still works. To try again, untick and tick Rooms.'
+      : 'The room-number reader could not start in this browser. Everything else still works.', { ms: 8000 });
+  }
+}
+
+async function readSigns(now) {
+  signBusy = true;
+  const engine = sign, id = sourceId, vw = video.videoWidth, vh = video.videoHeight;
+  let timer;
+  try {
+    // Every second look goes closer: only the part round a sign found before, in full
+    // detail. The looks in between search the whole picture for new signs.
+    const known = rooms.slice();
+    const focus = signTurn++ % 2 && known.length ? known[(signTurn >> 1) % known.length] : null;
+    let area = [0, 0, 1, 1];
+    if (focus) {
+      const b = bounds(focus.at), size = Math.max(0.36, (b[2] - b[0]) * 2.2, (b[3] - b[1]) * 2.2);
+      const left = Math.max(0, Math.min(1 - size, (b[0] + b[2] - size) / 2)), top = Math.max(0, Math.min(1 - size, (b[1] + b[3] - size) / 2));
+      if (size < 0.8) area = [left, top, size, size];
+    }
+    const k = Math.min(1, 1920 / Math.max(vw, vh)), w = Math.round(vw * k * area[2]), h = Math.round(vh * k * area[3]);
+    signCanvas.width = w; signCanvas.height = h;
+    sctx.drawImage(video, area[0] * vw, area[1] * vh, area[2] * vw, area[3] * vh, 0, 0, w, h);
+    const rgba = sctx.getImageData(0, 0, w, h).data;
+    const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Timed out')), 25000); });
+    const found = await Promise.race([engine.read(rgba, w, h), timeout]);
+    if (id !== sourceId || engine !== sign) return;
+    for (const f of found) {
+      f.corners = f.corners.map(([x, y]) => [area[0] + x * area[2], area[1] + y * area[3]]);
+      f.pixels = f.high * Math.max(w, h);
+      f.high = f.pixels / (k * Math.max(vw, vh));
+    }
+    const gap = signLast ? Math.min(3, (now - signLast) / 1000) : 0.5;
+    signLast = now;
+    signEvery += (gap - signEvery) * 0.3;
+    signLatency += (Math.min((performance.now() - now) / 1000, 3) - signLatency) * 0.3;
+    updateRooms(found, area, now / 1000);
+    signFails = 0;
+  } catch (e) {
+    if (engine === sign && signState === 'ready' && signFails++ < 3) {
+      console.warn('Room reader stopped: ' + e.message);
+      startReader(signFails > 1 ? ['wasm'] : undefined);
+    } else if (engine === sign) signState = 'failed';
+  } finally {
+    clearTimeout(timer);
+    signBusy = false;
+  }
+}
+
+const middle2 = c => [(c[0][0] + c[1][0] + c[2][0] + c[3][0]) / 4, (c[0][1] + c[1][1] + c[2][1] + c[3][1]) / 4];
+const bounds = c => [Math.min(...c.map(p => p[0])), Math.min(...c.map(p => p[1])), Math.max(...c.map(p => p[0])), Math.max(...c.map(p => p[1]))];
+const plain = s => s.replace(/[^A-Z0-9]/g, '');
+
+function updateRooms(found, area, now) {
+  const seen = [];
+  for (const f of found) {
+    const room = roomNumber(f.text);
+    if (!room || f.score < 0.75) continue;
+    // A single digit alone is often a door edge or a lamp: ask for a small, very clear one.
+    if (room.weak && (f.score < 0.93 || f.high > 0.09)) continue;
+    seen.push({ ...f, room, key: plain(room.text) });
+  }
+  const pairs = [];
+  seen.forEach((f, i) => rooms.forEach((r, j) => {
+    const dt = Math.min(2, now - r.time), [fx, fy] = middle2(f.corners), [rx, ry] = middle2(r.at);
+    const size = Math.hypot(r.at[1][0] - r.at[0][0], r.at[1][1] - r.at[0][1]);
+    const away = Math.min(Math.hypot(fx - rx, fy - ry), Math.hypot(fx - rx - r.vx * dt, fy - ry - r.vy * dt));
+    const same = r.votes.has(f.key);
+    if (away < (same ? 0.3 : 0.04) + size) pairs.push([away + (same ? 0 : 0.1), i, j]);
+  }));
+  pairs.sort((a, b) => a[0] - b[0]);
+  const usedF = new Set(), usedR = new Set();
+  for (const [, i, j] of pairs) {
+    if (usedF.has(i) || usedR.has(j)) continue;
+    usedF.add(i); usedR.add(j);
+    const f = seen[i], r = rooms[j], dt = Math.max(0.05, now - r.time);
+    const a = middle2(r.at), b = middle2(f.corners), keep = r.looks > 1 ? 0.5 : 1;
+    r.vx += ((b[0] - a[0]) / dt - r.vx) * keep;
+    r.vy += ((b[1] - a[1]) / dt - r.vy) * keep;
+    const size = c => Math.hypot(c[2][0] - c[0][0], c[2][1] - c[0][1]);
+    const growth = Math.max(-0.4, Math.min(0.4, Math.log(size(f.corners) / size(r.at)) / dt));
+    r.growth += (growth - r.growth) * 0.4;
+    r.at = f.corners; r.time = now; r.missed = 0; r.looks++;
+    vote(r, f);
+  }
+  seen.forEach((f, i) => {
+    if (usedF.has(i)) return;
+    const r = { at: f.corners, show: null, vx: 0, vy: 0, growth: 0, time: now, missed: 0, looks: 1, votes: new Map(), alpha: 0 };
+    vote(r, f);
+    rooms.push(r);
+  });
+  rooms = rooms.filter((r, j) => {
+    if (r.time === now || usedR.has(j)) return true;
+    const at = middle2(r.at), x = at[0] + r.vx * (now - r.time), y = at[1] + r.vy * (now - r.time);
+    // It drove out of the picture.
+    if (x < 0.03 || y < 0.03 || x > 0.97 || y > 0.97) return false;
+    // Only count a miss when this look covered the place where the sign should be.
+    if (x > area[0] && y > area[1] && x < area[0] + area[2] && y < area[1] + area[3]) r.missed++;
+    return r.missed < 2 && now - r.time < 4;
+  });
+}
+
+function vote(r, f) {
+  for (const v of r.votes.values()) v.weight *= 0.93;          // newer, closer looks count more
+  // Three clear looks in a row at another number: this is another sign, so start again.
+  r.streak = r.last === f.key ? r.streak + 1 : 1;
+  r.last = f.key;
+  if (r.streak === 3 && f.score > 0.9) for (const key of r.votes.keys()) if (key !== f.key) r.votes.delete(key);
+  const v = r.votes.get(f.key) || { weight: 0, count: 0, score: 0, text: f.room.text };
+  v.weight += f.score * f.score * (0.4 + 0.6 * f.least) * Math.min(1, f.pixels / 24);
+  v.count++;
+  v.score += (f.score - v.score) / Math.min(v.count, 5);
+  if (f.score >= v.score) v.text = f.room.text;
+  r.votes.set(f.key, v);
+  let all = 0, best = null;
+  for (const o of r.votes.values()) { all += o.weight; if (!best || o.weight > best.weight) best = o; }
+  r.best = best;
+  r.sure = best.score * best.weight / all;
+  r.ready = best.count > 1 && best.weight / all > 0.6;
+}
+
+function drawRooms(dt, u, vw, vh) {
+  if (!settings.rooms) return 0;
+  let shown = 0;
+  const now = performance.now() / 1000, k = 1 - Math.exp(-dt / SMOOTH);
+  for (const r of rooms) {
+    if (!r.ready) continue;
+    // A reading is already old when it arrives: move on at the sign's last speed. It also
+    // grows while the camera drives towards it.
+    const ahead = r.looks > 1 ? Math.min(1.5, now - r.time + SMOOTH) : 0;
+    const [cx, cy] = middle2(r.at), grow = r.looks > 2 ? Math.exp(r.growth * ahead) : 1, tight = 0.9;
+    const goal = r.at.map(([x, y]) => [cx + (x - cx) * grow * tight + r.vx * ahead * (1 + r.growth * ahead / 2),
+                                       cy + (y - cy) * grow * tight + r.vy * ahead * (1 + r.growth * ahead / 2)]);
+    if (!r.show) r.show = goal;
+    if (!video.paused) {
+      r.show = r.show.map((p, i) => [p[0] + (goal[i][0] - p[0]) * k, p[1] + (goal[i][1] - p[1]) * k]);
+      r.alpha += (1 - r.alpha) * (1 - Math.exp(-dt / 0.06));
+    }
+    const [left, top, right, bottom] = bounds(r.show);
+    if (right < 0 || bottom < 0 || left > 1 || top > 1) continue;
+    shown++;
+    ctx.globalAlpha = r.alpha;
+    ctx.strokeStyle = '#00FF00';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    r.show.forEach(([x, y], i) => ctx[i ? 'lineTo' : 'moveTo'](x * vw, y * vh));
+    ctx.closePath();
+    ctx.stroke();
+    label('Room ' + r.best.text + '  ' + Math.round(r.sure * 100) + '%', left * vw, top * vh - 3 * u, bottom * vh + 3 * u, u, vw, vh);
+  }
+  ctx.globalAlpha = 1;
+  return shown;
+}
+
 /* ---------- Drawing (requestAnimationFrame only) ---------- */
+
+function label(text, x, above, below, u, vw, vh) {
+  const tw = ctx.measureText(text).width + 10 * u;
+  const lx = Math.max(0, Math.min(x, vw - tw));
+  const ly = above - 18 * u >= 0 ? above - 18 * u : Math.min(below, vh - 18 * u);
+  ctx.fillStyle = 'rgba(8, 10, 9, .85)';
+  ctx.fillRect(lx, ly, tw, 18 * u);
+  ctx.fillStyle = '#00FF00';
+  ctx.fillText(text, lx + 5 * u, ly + 9.5 * u);
+}
 
 function draw(dt) {
   // The canvas has exactly the video's pixels; CSS scales both in the same way,
@@ -764,7 +1268,7 @@ function draw(dt) {
     ctx.fillText(text, lx + 5 * u, ly + 9.5 * u);
   }
   ctx.globalAlpha = 1;
-  return shown;
+  return shown + drawRooms(dt, u, vw, vh);
 }
 
 let lastDraw = 0, statsSince = 0;
@@ -774,7 +1278,10 @@ function loop(now) {
   if (active && video.currentTime !== lastFrameTime) {
     lastFrameTime = video.currentTime;
     if (ai && aiState === 'ready' && !busy) detectFrame(performance.now());
+    if (settings.rooms && signState === 'ready' && !signBusy && performance.now() - signLast > 200 + sign.pause * 1000) readSigns(performance.now());
   }
+  // The room reader is fetched after the main model, so the first boxes come sooner.
+  if (settings.rooms && signState === 'off' && aiState === 'ready') startReader();
   shownCount = draw(Math.min(0.1, (now - lastDraw) / 1000));
   lastDraw = now;
   if (now - statsSince >= 500) {
@@ -794,6 +1301,7 @@ function showStatus() {
   let text, state = '';
   if (aiState === 'loading') text = 'Loading AI model...' + (loadProgress > 0 && loadProgress < 1 ? ' ' + Math.round(loadProgress * 100) + '%' : '');
   else if (aiState === 'failed') { text = 'AI model failed'; state = 'error'; }
+  else if (settings.rooms && signState === 'loading' && !detecting) text = 'Loading room reader...' + (signProgress > 0 && signProgress < 1 ? ' ' + Math.round(signProgress * 100) + '%' : '');
   else if (!source) text = 'AI model ready';
   else if (source === 'file' && video.paused) text = 'Paused';
   else if (detecting) { text = 'Detecting ' + shownCount + (shownCount === 1 ? ' object' : ' objects'); state = 'live'; }
@@ -829,7 +1337,7 @@ function refresh() {
   showStatus();
 }
 
-function forget() { cancelSetup(); sourceId++; tracks = []; lastSent = 0; lastFrameTime = -1; }
+function forget() { cancelSetup(); sourceId++; tracks = []; rooms = []; signLast = 0; signTurn = 0; lastSent = 0; lastFrameTime = -1; }
 
 function stop() {
   forget();
@@ -872,7 +1380,7 @@ async function startCamera() {
     let s;
     try {
       s = await navigator.mediaDevices.getUserMedia({
-        audio: false, video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...pick }
+        audio: false, video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 }, ...pick }
       });
     } catch (e) {
       if (e.name !== 'OverconstrainedError' && e.name !== 'NotFoundError') throw e;
@@ -1009,7 +1517,7 @@ $('file').addEventListener('change', e => {
   play();
 });
 $('playBtn').addEventListener('click', () => video.paused ? play() : video.pause());
-$('retryBtn').addEventListener('click', () => { say(''); startAI(); });
+$('retryBtn').addEventListener('click', () => { say(''); if (signState === 'failed') signState = 'off'; startAI(); });
 video.addEventListener('play', refresh);
 video.addEventListener('pause', refresh);
 video.addEventListener('ended', () => {        // loop uploaded videos
@@ -1029,9 +1537,11 @@ function readControls() {
   settings.humans = $('showHumans').checked;
   settings.vehicles = $('showVehicles').checked;
   settings.animals = $('showAnimals').checked;
+  settings.rooms = $('showRooms').checked;
+  if (!settings.rooms) { rooms = []; if (signState === 'failed') signState = 'off'; }
   $('confidenceOut').value = settings.confidence.toFixed(2);
 }
-for (const id of ['confidence', 'showHumans', 'showVehicles', 'showAnimals']) $(id).addEventListener('input', readControls);
+for (const id of ['confidence', 'showHumans', 'showVehicles', 'showAnimals', 'showRooms']) $(id).addEventListener('input', readControls);
 readControls();
 refresh();
 startAI();
