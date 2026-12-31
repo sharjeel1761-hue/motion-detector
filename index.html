@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Version 7: reads room numbers in corridors. RF-DETR and PP-OCRv6 models (Hugging Face), COCO-SSD as fallback -->
+<!-- Version 8: same AI and same results as version 7, with less work per picture. RF-DETR and PP-OCRv6 models (Hugging Face), COCO-SSD as fallback -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -146,7 +146,7 @@
   <div id="empty">
     <h1>Start the camera or upload a video</h1>
     <p>People, vehicles, animals and room numbers get a green box, even while the camera moves. Your video stays on this device.</p>
-    <p id="version">Version 7</p>
+    <p id="version">Version 8</p>
   </div>
   <div id="hud">
     <div id="status">Loading AI model...</div>
@@ -280,7 +280,11 @@ function createEngine() {
     ort.env.logLevel = 'error';
     const model = await download(RFDETR, RFDETR_BYTES, onProgress);
     contextLost = false;
-    session = await ort.InferenceSession.create(model, { executionProviders: ['webgpu'] });
+    session = await ort.InferenceSession.create(model, {
+      executionProviders: ['webgpu'],
+      // The picture is always this size, so about a quarter of the steps are worked out once, here.
+      freeDimensionOverrides: { batch_size: 1, height: RFDETR_SIZE, width: RFDETR_SIZE }
+    });
     const device = await ort.env.webgpu.device;
     if (device) device.lost.then(() => { contextLost = true; onLost(); });
     const blank = new Uint8ClampedArray(RFDETR_SIZE * RFDETR_SIZE * 4);
@@ -540,6 +544,18 @@ function recoverAI(error) {
 const MIN_SCORE = 0.25;        // weaker sightings are ignored completely
 const work = document.createElement('canvas');
 const wctx = work.getContext('2d', { willReadFrequently: true });
+// Reading a full-size picture's pixels can make the video stutter, so the room reader's
+// worker does it. The page only hands the picture over, or reads it if the browser can't.
+let handOver = !!(window.createImageBitmap && window.OffscreenCanvas);
+async function snapshot(x, y, w, h) {
+  if (!handOver) return null;
+  try { return await createImageBitmap(video, x, y, w, h); }
+  catch (e) {
+    if (video.readyState >= 2) { handOver = false; console.warn('Pictures can’t be handed over: ' + e.message); }
+    return null;
+  }
+}
+
 let busy = false, sourceId = 0, lastFrameTime = -1, lastSent = 0;
 let interval = 0.1, latency = 0.1;
 
@@ -558,6 +574,7 @@ async function detectFrame(now) {
     interval += (Math.min(gap, 2) - interval) * 0.2;
     latency += (Math.min((performance.now() - now) / 1000, 2) - latency) * 0.2;
     updateTracks(found, gap);
+    tellParent(found);
     if (!detecting) { detecting = true; showStatus(); }
   } catch (e) {
     if (engine === ai && aiState === 'ready') recoverAI(e);
@@ -611,6 +628,21 @@ function measure(d, vw, vh) {
   const shape = d.h * vh / (d.w * vw);
   const upright = cut ? 0 : Math.max(0, Math.min(1, (shape - 1.2) / 0.4));
   return { metres: (byWidth + (byHeight - byWidth) * upright) * slant, whole: upright === 1, most: false };
+}
+
+// When another page of the same site shows this one inside itself (the delivery car's phone
+// page does), it gets the result of every finished check. Opened on its own, this does nothing.
+const KINDS = { humans: 'person', vehicles: 'vehicle', animals: 'animal' };
+function tellParent(found) {
+  if (window.parent === window || !/^https?:$/.test(location.protocol)) return;
+  const vw = video.videoWidth, vh = video.videoHeight, focal = TYPICAL_FOCAL * Math.max(vw, vh) * distanceScale;
+  const list = found.map(d => ({
+    kind: KINDS[d.group],
+    angle: -Math.atan((d.x + d.w / 2 - 0.5) * vw / focal),      // radians, positive to the left
+    distance: measure(d, vw, vh).metres * distanceScale,        // metres
+    score: d.score
+  })).filter(o => o.distance > 0 && isFinite(o.distance));
+  window.parent.postMessage({ type: 'detections', version: 1, list }, location.origin);
 }
 
 // Averages the readings of each object. While it stands still, over about two seconds,
@@ -827,35 +859,55 @@ function createReader() {
     throw error;
   }
 
-  // Shrinks smoothly (every pixel counts), so thin strokes don't vanish.
+  // Which source pixels make up each pixel of a shrunken line, and how much each counts.
+  // The picture's size rarely changes, so the last few answers are kept.
+  const plans = new Map();
+  function plan(from, to) {
+    const key = from + '>' + to;
+    if (plans.has(key)) return plans.get(key);
+    const k = from / to, r = Math.max(1, k), taps = Math.floor(2 * r) + 1;
+    const start = new Int32Array(to), count = new Int32Array(to), share = new Float64Array(to * taps);
+    for (let i = 0; i < to; i++) {
+      const c = (i + 0.5) * k - 0.5, a = Math.max(0, Math.ceil(c - r)), b = Math.min(from - 1, Math.floor(c + r));
+      let sum = 0;
+      for (let j = a; j <= b; j++) sum += share[i * taps + j - a] = Math.max(0, 1 - Math.abs(j - c) / r);
+      for (let j = a; j <= b; j++) share[i * taps + j - a] /= sum;
+      start[i] = a; count[i] = b - a + 1;
+    }
+    if (plans.size > 7) plans.clear();
+    const made = { start, count, share, taps };
+    plans.set(key, made);
+    return made;
+  }
+
+  // Shrinks smoothly (every pixel counts), so thin strokes don't vanish, and writes the
+  // result as the finder wants it: all blue, then all green, then all red.
+  let mid = new Float32Array(0), input = new Float32Array(0);
   function shrink(rgba, w, h, dw, dh) {
-    const steps = (from, to) => {
-      const k = from / to, r = Math.max(1, k), out = [];
-      for (let i = 0; i < to; i++) {
-        const c = (i + 0.5) * k - 0.5, a = Math.max(0, Math.ceil(c - r)), b = Math.min(from - 1, Math.floor(c + r));
-        const f = [];
-        let sum = 0;
-        for (let j = a; j <= b; j++) { const v = Math.max(0, 1 - Math.abs(j - c) / r); f.push(v); sum += v; }
-        out.push([a, f.map(v => v / sum)]);
+    const X = plan(w, dw), Y = plan(h, dh), n = dw * dh, line = dw * 3, sum = new Float32Array(line);
+    if (mid.length < line * h) mid = new Float32Array(line * h);
+    if (input.length !== n * 3) input = new Float32Array(n * 3);
+    for (let y = 0, o = 0; y < h; y++) for (let x = 0; x < dw; x++, o += 3) {
+      let p = (y * w + X.start[x]) * 4, r = 0, g = 0, b = 0;
+      for (let j = x * X.taps, end = j + X.count[x]; j < end; j++, p += 4) {
+        const v = X.share[j];
+        r += rgba[p] * v; g += rgba[p + 1] * v; b += rgba[p + 2] * v;
       }
-      return out;
-    };
-    const X = steps(w, dw), Y = steps(h, dh), mid = new Float32Array(dw * h * 3), out = new Float32Array(dw * dh * 3);
-    for (let y = 0; y < h; y++) for (let x = 0; x < dw; x++) {
-      const [a, f] = X[x], o = (y * dw + x) * 3;
-      for (let j = 0; j < f.length; j++) {
-        const p = (y * w + a + j) * 4, v = f[j];
-        mid[o] += rgba[p] * v; mid[o + 1] += rgba[p + 1] * v; mid[o + 2] += rgba[p + 2] * v;
-      }
+      mid[o] = r; mid[o + 1] = g; mid[o + 2] = b;
     }
     for (let y = 0; y < dh; y++) {
-      const [a, f] = Y[y];
-      for (let j = 0; j < f.length; j++) {
-        const v = f[j], from = (a + j) * dw * 3, to = y * dw * 3;
-        for (let i = 0; i < dw * 3; i++) out[to + i] += mid[from + i] * v;
+      sum.fill(0);
+      for (let j = 0; j < Y.count[y]; j++) {
+        const v = Y.share[y * Y.taps + j], from = (Y.start[y] + j) * line;
+        for (let i = 0; i < line; i++) sum[i] += mid[from + i] * v;
+      }
+      for (let x = 0, i = y * dw; x < dw; x++, i++) {
+        input[i] = (sum[x * 3 + 2] / 255 - 0.485) / 0.229;
+        input[n + i] = (sum[x * 3 + 1] / 255 - 0.456) / 0.224;
+        input[2 * n + i] = (sum[x * 3] / 255 - 0.406) / 0.225;
       }
     }
-    return out;
+    return input;
   }
 
   // Turns the finder's map into shapes, one round each piece of writing. Two are tried: a
@@ -912,12 +964,7 @@ function createReader() {
   async function read(rgba, w, h) {
     const k = Math.min(1, long / Math.max(w, h));
     const dw = Math.max(32, Math.round(w * k / 32) * 32), dh = Math.max(32, Math.round(h * k / 32) * 32);
-    const small = shrink(rgba, w, h, dw, dh), n = dw * dh, input = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) {        // blue, green, red
-      input[i] = (small[i * 3 + 2] / 255 - 0.485) / 0.229;
-      input[n + i] = (small[i * 3 + 1] / 255 - 0.456) / 0.224;
-      input[2 * n + i] = (small[i * 3] / 255 - 0.406) / 0.225;
-    }
+    const input = shrink(rgba, w, h, dw, dh);
     const result = await finder.run({ [finder.inputNames[0]]: new ort.Tensor('float32', input, [1, 3, dh, dw]) });
     const map = result[finder.outputNames[0]];
     const spots = rectangles(await map.getData(), dw, dh)
@@ -966,7 +1013,21 @@ function createReader() {
     return { text: text.trim(), score: text ? sum / text.length : 0, least };
   }
 
-  return { start, read };
+  // Unpacks a picture sent by the page.
+  let canvas = null, pen = null;
+  function readPicture(picture, w, h) {
+    if (!canvas) {
+      canvas = new OffscreenCanvas(w, h);
+      pen = canvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    pen.imageSmoothingQuality = 'high';      // only matters above 1920 pixels
+    pen.drawImage(picture, 0, 0, w, h);
+    picture.close();
+    return read(pen.getImageData(0, 0, w, h).data, w, h);
+  }
+
+  return { start, read, readPicture };
 }
 
 /* ---------- Which writing is a room number? ---------- */
@@ -1010,7 +1071,7 @@ function workerReader(kinds, onProgress) {
   const code = `const reader = (${createReader})();
     onmessage = async ({ data: m }) => {
       try {
-        postMessage({ result: m.kinds ? await reader.start(m.kinds, p => postMessage({ progress: p })) : await reader.read(m.rgba, m.w, m.h) });
+        postMessage({ result: m.kinds ? await reader.start(m.kinds, p => postMessage({ progress: p })) : await (m.picture ? reader.readPicture(m.picture, m.w, m.h) : reader.read(m.rgba, m.w, m.h)) });
       } catch (e) { postMessage({ error: String(e && e.message || e), isNetwork: !!(e && e.isNetwork) }); }
     };`;
   const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
@@ -1029,7 +1090,8 @@ function workerReader(kinds, onProgress) {
   });
   const close = () => { worker.terminate(); URL.revokeObjectURL(url); settle('reject', new Error('Closed')); };
   return ask({ kinds }).then(
-    info => ({ ...info, close, pause: 0, read: (rgba, w, h) => ask({ rgba, w, h }, [rgba.buffer]) }),
+    info => ({ ...info, close, pause: 0, read: (rgba, w, h) => ask({ rgba, w, h }, [rgba.buffer]),
+             readPicture: (picture, w, h) => ask({ picture, w, h }, [picture]) }),
     e => { close(); throw e; });
 }
 
@@ -1047,7 +1109,7 @@ async function startReader(kinds = ['webgpu', 'wasm']) {
     }
     if (!sign) {                       // in the page it would hold up the picture, so read less often
       const reader = createReader();
-      sign = { ...await reader.start(kinds, onProgress), pause: 2, read: reader.read, close() {} };
+      sign = { ...await reader.start(kinds, onProgress), pause: 2, read: reader.read, readPicture: null, close() {} };
     }
     signState = 'ready';
     console.info('Room reader: PP-OCRv6 on ' + sign.backend);
@@ -1076,11 +1138,17 @@ async function readSigns(now) {
       if (size < 0.8) area = [left, top, size, size];
     }
     const k = Math.min(1, 1920 / Math.max(vw, vh)), w = Math.round(vw * k * area[2]), h = Math.round(vh * k * area[3]);
-    signCanvas.width = w; signCanvas.height = h;
-    sctx.drawImage(video, area[0] * vw, area[1] * vh, area[2] * vw, area[3] * vh, 0, 0, w, h);
-    const rgba = sctx.getImageData(0, 0, w, h).data;
+    const part = [area[0] * vw, area[1] * vh, area[2] * vw, area[3] * vh];
+    const picture = engine.readPicture && await snapshot(...part.map(Math.round));
+    if (id !== sourceId || engine !== sign) { if (picture) picture.close(); return; }
+    let rgba = null;
+    if (!picture) {
+      signCanvas.width = w; signCanvas.height = h;
+      sctx.drawImage(video, ...part, 0, 0, w, h);
+      rgba = sctx.getImageData(0, 0, w, h).data;
+    }
     const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Timed out')), 25000); });
-    const found = await Promise.race([engine.read(rgba, w, h), timeout]);
+    const found = await Promise.race([picture ? engine.readPicture(picture, w, h) : engine.read(rgba, w, h), timeout]);
     if (id !== sourceId || engine !== sign) return;
     for (const f of found) {
       f.corners = f.corners.map(([x, y]) => [area[0] + x * area[2], area[1] + y * area[3]]);
@@ -1093,6 +1161,7 @@ async function readSigns(now) {
     signLatency += (Math.min((performance.now() - now) / 1000, 3) - signLatency) * 0.3;
     updateRooms(found, area, now / 1000);
     signFails = 0;
+    if (!detecting && !wantsObjects()) { detecting = true; showStatus(); }
   } catch (e) {
     if (engine === sign && signState === 'ready' && signFails++ < 3) {
       console.warn('Room reader stopped: ' + e.message);
@@ -1221,13 +1290,15 @@ function label(text, x, above, below, u, vw, vh) {
   ctx.fillText(text, lx + 5 * u, ly + 9.5 * u);
 }
 
+let blank = false;             // nothing is drawn, so there is nothing to wipe
 function draw(dt) {
   // The canvas has exactly the video's pixels; CSS scales both in the same way,
   // so a box can't end up beside its object.
   const vw = video.videoWidth, vh = video.videoHeight;
   if (overlay.width !== vw || overlay.height !== vh) { overlay.width = vw; overlay.height = vh; }
-  ctx.clearRect(0, 0, vw, vh);
-  if (!source || !vw) return 0;
+  if (!blank) ctx.clearRect(0, 0, vw, vh);
+  blank = !source || !vw || (!tracks.length && !rooms.length);
+  if (blank) return 0;
   // Video pixels per screen pixel: keeps lines and text the same size on every screen.
   const u = 1 / Math.min(stage.clientWidth / vw, stage.clientHeight / vh);
   const k = 1 - Math.exp(-dt / SMOOTH);
@@ -1271,13 +1342,17 @@ function draw(dt) {
   return shown + drawRooms(dt, u, vw, vh);
 }
 
+// With Humans, Vehicles and Animals all unticked, the object AI rests. "Set distance"
+// needs it to find the person, so it runs during the countdown.
+const wantsObjects = () => settings.humans || settings.vehicles || settings.animals || !$('countdown').hidden;
+
 let lastDraw = 0, statsSince = 0;
 function loop(now) {
   requestAnimationFrame(loop);
   const active = source && !video.paused && video.readyState >= 2 && video.videoWidth;
   if (active && video.currentTime !== lastFrameTime) {
     lastFrameTime = video.currentTime;
-    if (ai && aiState === 'ready' && !busy) detectFrame(performance.now());
+    if (ai && aiState === 'ready' && !busy && wantsObjects()) detectFrame(performance.now());
     if (settings.rooms && signState === 'ready' && !signBusy && performance.now() - signLast > 200 + sign.pause * 1000) readSigns(performance.now());
   }
   // The room reader is fetched after the main model, so the first boxes come sooner.
@@ -1286,7 +1361,7 @@ function loop(now) {
   lastDraw = now;
   if (now - statsSince >= 500) {
     const rate = 1 / interval;
-    $('stats').hidden = !detecting || !active;
+    $('stats').hidden = !detecting || !active || !wantsObjects();
     $('stats').textContent = active && ai ? ai.name + ', ' + (rate < 3 ? rate.toFixed(1) : Math.round(rate)) + ' checks/s' : '';
     showStatus();
     statsSince = now;
@@ -1538,6 +1613,7 @@ function readControls() {
   settings.vehicles = $('showVehicles').checked;
   settings.animals = $('showAnimals').checked;
   settings.rooms = $('showRooms').checked;
+  if (!wantsObjects()) { tracks = []; lastSent = 0; }
   if (!settings.rooms) { rooms = []; if (signState === 'failed') signState = 'off'; }
   $('confidenceOut').value = settings.confidence.toFixed(2);
 }
